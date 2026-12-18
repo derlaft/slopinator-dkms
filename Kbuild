@@ -6,7 +6,9 @@
 # only `rustc` and the Rust library sources (`rust-src`) on the build host.
 # `core` is compiled from rust-src with the same flags (needed for inlining);
 # the resulting object references nothing from it at link time (panics
-# abort), so only slopemu.o is linked into the module.
+# abort), so only slopemu.o is linked into the module.  objtool runs on it
+# like on any C object, so its return-thunk/retpoline call sites get listed
+# in .return_sites/.retpoline_sites and are patched at module load.
 
 obj-m := slopinator.o
 slopinator-y := src/slopinator_main.o slopemu.o
@@ -26,14 +28,15 @@ SLOP_RUSTFLAGS := --target x86_64-unknown-none \
 	-Cforce-unwind-tables=n -Cembed-bitcode=n -Cjump-tables=n \
 	--cap-lints=warn
 ifdef CONFIG_MITIGATION_RETPOLINE
-SLOP_RUSTFLAGS += -Zretpoline-external-thunk
+SLOP_RUSTFLAGS += -Zretpoline-external-thunk -Zindirect-branch-cs-prefix
 endif
 ifdef CONFIG_MITIGATION_RETHUNK
 SLOP_RUSTFLAGS += -Zfunction-return=thunk-extern
 SLOP_RUSTCFG += --cfg slop_rethunk
 endif
-ifdef CONFIG_MITIGATION_SLS
-SLOP_RUSTFLAGS += -Ctarget-feature=+harden-sls-ijmp,+harden-sls-ret
+# Same function padding as the kernel's own Rust code (call depth tracking).
+ifdef CONFIG_CALL_PADDING
+SLOP_RUSTFLAGS += -Zpatchable-function-entry=$(CONFIG_FUNCTION_PADDING_BYTES),$(CONFIG_FUNCTION_PADDING_BYTES)
 endif
 ifdef CONFIG_X86_KERNEL_IBT
 SLOP_RUSTFLAGS += -Zcf-protection=branch
@@ -55,7 +58,8 @@ quiet_cmd_rustcore = RUSTC   $@
 		-L $(RB) --extern core=$(RB)/libcore.rlib --emit=obj -o $@ && \
 	if $(OBJDUMP) -r $@ | grep -q -E 'GOTPCREL|GOTOFF|TLSGD'; then \
 		echo "slopinator: $@ has relocations the module loader can't handle" >&2; \
-		rm -f $@; exit 1; fi
+		rm -f $@; exit 1; fi \
+	$(cmd_objtool)
 
 targets += slopemu.o
 $(obj)/slopemu.o: $(SLOP_RS) $(src)/rust/kbuild/compiler_builtins.rs FORCE

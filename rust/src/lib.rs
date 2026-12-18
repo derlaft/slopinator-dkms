@@ -185,7 +185,10 @@ pub unsafe extern "C" fn slop_commit(insn: *mut Insn, regs: *mut Regs, cb: *mut 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     extern "C" {
-        fn slop_rust_panic() -> !;
+        fn slop_rust_panic();
     }
+    // Not declared noreturn so the function ends in a plain jump, which
+    // objtool can follow (slop_rust_panic() calls panic()).
     unsafe { slop_rust_panic() }
+    loop {}
 }

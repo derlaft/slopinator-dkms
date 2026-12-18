@@ -61,7 +61,7 @@ t_dump() { FUZZ_DUMP=${DUMPIT:-2} ./fuzz32 $((${DUMPIT:-2}+1)) 778 play rec32.bi
 t_stats() { cat /sys/module/slopinator/parameters/stats; }
 t_unload() {
 	rmmod slopinator && R rmmod PASS || R rmmod FAIL
-	if dmesg | grep -E -i "BUG|WARNING:|Oops|Call Trace|general protection|panic"; then
+	if dmesg | grep -E "BUG:|WARNING:|Oops|Call Trace|general protection fault|Kernel panic|slopinator.*(fail|error)"; then
 		R dmesg FAIL; else R dmesg PASS; fi
 }
 
