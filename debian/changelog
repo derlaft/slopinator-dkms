@@ -1,4 +1,4 @@
-slopinator-dkms (0.1.0-2) unstable; urgency=medium
+slopinator (0.1.0-2) unstable; urgency=medium
 
   * Review fixes: uprobe single-step hand-off, fault signals for unkillable
     tasks, unload race, RSP write-back, flat code segments only.
