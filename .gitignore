@@ -11,3 +11,4 @@ tests/fuzz/fuzz32
 modules.order
 Module.symvers
 .tmp_versions/
+*.deb
