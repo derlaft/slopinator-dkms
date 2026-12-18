@@ -1,3 +1,12 @@
+slopinator-dkms (0.1.0-2) unstable; urgency=medium
+
+  * Review fixes: uprobe single-step hand-off, fault signals for unkillable
+    tasks, unload race, RSP write-back, flat code segments only.
+  * Emulate on the live XMM registers (no full FPU save/restore per trap),
+    faster PCMPxSTRx, one code fetch per trap.
+
+ -- slopinator maintainers <slopinator@localhost>  Fri, 18 Dec 2026 11:20:00 +0000
+
 slopinator (0.1.0-1) unstable; urgency=medium
 
   * Initial release.
