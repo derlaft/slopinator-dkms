@@ -1,0 +1,13 @@
+rust/target/
+rust-build/
+tests/fuzz/fuzz64
+tests/fuzz/fuzz32
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+.*.cmd
+modules.order
+Module.symvers
+.tmp_versions/

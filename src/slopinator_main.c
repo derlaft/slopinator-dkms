@@ -1,0 +1,584 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * slopinator - run SSSE3 / SSE4.1 / SSE4.2 code on x86-64 CPUs without them.
+ *
+ * User space executing an unsupported instruction raises #UD.  The kernel's
+ * #UD handler calls the die notifier chain (notify_die(DIE_TRAP)) before it
+ * sends SIGILL; we hook that chain, emulate the instruction with the Rust
+ * core (rust/src) and tell the kernel the trap was handled.
+ *
+ * Fast path (in the notifier, IRQs off, may not sleep):
+ *   user memory is accessed with the *_nofault helpers; consecutive
+ *   emulatable instructions are executed in one trap ("batching").
+ * Slow path (task_work, before returning to user, may sleep):
+ *   used when the fast path hit a not-present page; faults pages in and
+ *   delivers SIGSEGV for real faults.
+ *
+ * FPU: kernel_fpu_begin() saves the task's live FPU registers into its
+ * fpstate and sets TIF_NEED_FPU_LOAD, so the in-memory image is
+ * authoritative and is restored on the way back to user space.  We edit that
+ * image (legacy FXSAVE region; XSTATE_BV fixed up when XSAVE is used).
+ */
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
+#include <linux/kdebug.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/percpu.h>
+#include <linux/ratelimit.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/sched/task_stack.h>
+#include <linux/signal.h>
+#include <linux/slab.h>
+#include <linux/task_work.h>
+#include <linux/uaccess.h>
+#include <linux/cpuhotplug.h>
+#include <linux/wait_bit.h>
+
+#include <asm/cpufeature.h>
+#include <asm/cpuid/api.h>
+#include <asm/fpu/api.h>
+#include <asm/fpu/types.h>
+#include <asm/msr.h>
+#include <asm/processor.h>
+#include <asm/ptrace.h>
+#include <asm/trapnr.h>
+
+#include "../include/slopemu.h"
+
+MODULE_DESCRIPTION("SSSE3/SSE4.1/SSE4.2 instruction emulator for older x86-64 CPUs");
+MODULE_LICENSE("GPL");
+MODULE_VERSION("0.1.0");
+
+static int max_batch = 32;
+module_param(max_batch, int, 0644);
+MODULE_PARM_DESC(max_batch, "Max consecutive instructions emulated per trap (1 = no batching)");
+
+static bool log_unhandled;
+module_param(log_unhandled, bool, 0644);
+MODULE_PARM_DESC(log_unhandled, "Log (rate limited) user #UD traps that are not emulated");
+
+static bool fake_cpuid;
+module_param(fake_cpuid, bool, 0444);
+MODULE_PARM_DESC(fake_cpuid, "EXPERIMENTAL, AMD K8/K10 only: make CPUID report SSSE3/SSE4.1/SSE4.2 system-wide");
+
+/* ------------------------------------------------------------ stats --- */
+
+enum {
+	ST_TRAPS,	/* #UD traps that we handled */
+	ST_INSNS,	/* instructions emulated */
+	ST_SLOW,	/* slow path (task_work) runs */
+	ST_PASS,	/* #UD traps passed on (SIGILL) */
+	ST_FPE,		/* SIGFPE delivered */
+	ST_SEGV,	/* SIGSEGV delivered */
+	ST_NR
+};
+static const char *const st_names[ST_NR] = {
+	"traps", "insns", "slowpath", "passed", "sigfpe", "sigsegv"
+};
+static DEFINE_PER_CPU(u64, slop_stats[ST_NR]);
+#define STAT_ADD(i, n) this_cpu_add(slop_stats[i], (n))
+
+static int stats_get(char *buf, const struct kernel_param *kp)
+{
+	int len = 0;
+
+	for (int i = 0; i < ST_NR; i++) {
+		u64 sum = 0;
+		int cpu;
+
+		for_each_possible_cpu(cpu)
+			sum += per_cpu(slop_stats[i], cpu);
+		len += sysfs_emit_at(buf, len, "%s %llu\n", st_names[i], sum);
+	}
+	return len;
+}
+
+static const struct kernel_param_ops stats_ops = { .get = stats_get };
+module_param_cb(stats, &stats_ops, NULL, 0444);
+MODULE_PARM_DESC(stats, "Emulation statistics");
+
+/* ---------------------------------------------- core callbacks (C ABI) --- */
+
+struct slop_cb {
+	bool sleepable;
+};
+
+int slop_read_mem(void *cb, u64 addr, void *dst, size_t len)
+{
+	const void __user *p = (const void __user *)(unsigned long)addr;
+
+	if (((struct slop_cb *)cb)->sleepable)
+		return copy_from_user(dst, p, len) ? -EFAULT : 0;
+	return copy_from_user_nofault(dst, p, len) ? -EFAULT : 0;
+}
+
+int slop_write_mem(void *cb, u64 addr, const void *src, size_t len)
+{
+	void __user *p = (void __user *)(unsigned long)addr;
+
+	if (((struct slop_cb *)cb)->sleepable)
+		return copy_to_user(p, src, len) ? -EFAULT : 0;
+	return copy_to_user_nofault(p, src, len) ? -EFAULT : 0;
+}
+
+/*
+ * We run in the context of the trapping task, in the kernel.  The user FS
+ * base is still live in MSR_FS_BASE (the kernel doesn't use FS); the user
+ * GS base was swapped into MSR_KERNEL_GS_BASE on entry (SWAPGS or FRED).
+ * Both are reloaded on context switch, so this is valid in task_work too.
+ * In compat mode these MSRs hold the base of the loaded FS/GS descriptor.
+ */
+u64 slop_seg_base(void *cb, u32 seg)
+{
+	u64 v = 0;
+
+	if (seg == 4)
+		rdmsrq(MSR_FS_BASE, v);
+	else if (seg == 5)
+		rdmsrq(MSR_KERNEL_GS_BASE, v);
+	return v;
+}
+
+void slop_rust_panic(void)
+{
+	panic("slopinator: Rust core panicked");
+}
+
+/* ------------------------------------------------------- helpers --- */
+
+static void regs_to_slop(const struct pt_regs *regs, struct slop_regs *sr)
+{
+	sr->gpr[0] = regs->ax;
+	sr->gpr[1] = regs->cx;
+	sr->gpr[2] = regs->dx;
+	sr->gpr[3] = regs->bx;
+	sr->gpr[4] = regs->sp;
+	sr->gpr[5] = regs->bp;
+	sr->gpr[6] = regs->si;
+	sr->gpr[7] = regs->di;
+	sr->gpr[8] = regs->r8;
+	sr->gpr[9] = regs->r9;
+	sr->gpr[10] = regs->r10;
+	sr->gpr[11] = regs->r11;
+	sr->gpr[12] = regs->r12;
+	sr->gpr[13] = regs->r13;
+	sr->gpr[14] = regs->r14;
+	sr->gpr[15] = regs->r15;
+	sr->rip = regs->ip;
+	sr->rflags = regs->flags;
+	sr->mode64 = user_64bit_mode((struct pt_regs *)regs);
+}
+
+static void slop_to_regs(const struct slop_regs *sr, struct pt_regs *regs)
+{
+	regs->ax = sr->gpr[0];
+	regs->cx = sr->gpr[1];
+	regs->dx = sr->gpr[2];
+	regs->bx = sr->gpr[3];
+	/* sp is never written by an emulated instruction */
+	regs->bp = sr->gpr[5];
+	regs->si = sr->gpr[6];
+	regs->di = sr->gpr[7];
+	regs->r8 = sr->gpr[8];
+	regs->r9 = sr->gpr[9];
+	regs->r10 = sr->gpr[10];
+	regs->r11 = sr->gpr[11];
+	regs->r12 = sr->gpr[12];
+	regs->r13 = sr->gpr[13];
+	regs->r14 = sr->gpr[14];
+	regs->r15 = sr->gpr[15];
+	regs->ip = sr->rip;
+	/* only the arithmetic flags can change */
+	regs->flags = (regs->flags & ~0x8d5UL) | (sr->rflags & 0x8d5UL);
+}
+
+/*
+ * Return the task's in-memory FXSAVE image.  Must be called between
+ * kernel_fpu_begin() and kernel_fpu_end() (the registers have then been saved
+ * to fpstate and will be restored from there on return to user space).
+ */
+static u8 *slop_fx_area(void)
+{
+	/* x86_task_fpu() is an out-of-line, unexported helper with
+	 * CONFIG_X86_DEBUG_FPU; this is its definition. */
+	struct fpu *fpu = (struct fpu *)((void *)current + sizeof(struct task_struct));
+	union fpregs_state *st = &fpu->fpstate->regs;
+
+	if (boot_cpu_has(X86_FEATURE_XSAVE)) {
+		struct xregs_state *xs = &st->xsave;
+		u64 bv = xs->header.xfeatures;
+
+		/*
+		 * XSAVE{OPT,C,S} don't write components in their initial
+		 * state and XRSTOR would re-initialise them: materialise the
+		 * init state before editing and mark the components present.
+		 */
+		if (!(bv & XFEATURE_MASK_FP)) {
+			struct fxregs_state *fx = &st->fxsave;
+
+			fx->cwd = 0x37f;
+			fx->swd = 0;
+			fx->twd = 0;
+			fx->fop = 0;
+			fx->rip = 0;
+			fx->rdp = 0;
+			memset(fx->st_space, 0, sizeof(fx->st_space));
+		}
+		if (!(bv & XFEATURE_MASK_SSE)) {
+			memset(st->fxsave.xmm_space, 0, sizeof(st->fxsave.xmm_space));
+			st->fxsave.mxcsr = MXCSR_DEFAULT;
+		}
+		xs->header.xfeatures = bv | XFEATURE_MASK_FP | XFEATURE_MASK_SSE;
+	}
+	return (u8 *)&st->fxsave;
+}
+
+static void slop_signal(int sig, int code, unsigned long addr)
+{
+	struct kernel_siginfo info;
+
+	/* A blocked or ignored synchronous fault signal must still kill,
+	 * like force_sig_fault() does for real faults. */
+	if (sigismember(&current->blocked, sig) ||
+	    current->sighand->action[sig - 1].sa.sa_handler == SIG_IGN) {
+		force_sig(sig);
+		return;
+	}
+	clear_siginfo(&info);
+	info.si_signo = sig;
+	info.si_errno = 0;
+	info.si_code = code;
+	info.si_addr = (void __user *)addr;
+	send_sig_info(sig, &info, current);
+}
+
+static int fpe_code(u32 err)
+{
+	if (err & 0x001)
+		return FPE_FLTINV;
+	if (err & 0x004)
+		return FPE_FLTDIV;
+	if (err & 0x008)
+		return FPE_FLTOVF;
+	if (err & 0x012)
+		return FPE_FLTUND;
+	return FPE_FLTRES;
+}
+
+/* Fetch up to 15 instruction bytes; returns the number fetched (0 = fault). */
+static size_t fetch_insn(struct slop_cb *cb, u64 ip, u8 *buf)
+{
+	size_t n = PAGE_SIZE - (ip & (PAGE_SIZE - 1));
+
+	if (!slop_read_mem(cb, ip, buf, 15))
+		return 15;
+	/* the instruction may end before an unmapped page */
+	if (n < 15 && !slop_read_mem(cb, ip, buf, n))
+		return n;
+	return 0;
+}
+
+static void log_ud(struct pt_regs *regs, const u8 *code, size_t n)
+{
+	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 10);
+
+	if (!log_unhandled || !__ratelimit(&rs))
+		return;
+	pr_info("%s[%d]: unhandled #UD at %lx: %*ph\n", current->comm,
+		task_pid_nr(current), regs->ip, (int)min_t(size_t, n, 15), code);
+}
+
+/* ------------------------------------------------------ slow path --- */
+
+struct slop_work {
+	struct callback_head head;
+	unsigned long ip;
+};
+
+static atomic_t slop_pending = ATOMIC_INIT(0);
+
+static void slop_work_fn(struct callback_head *head)
+{
+	struct slop_work *w = container_of(head, struct slop_work, head);
+	struct pt_regs *regs = task_pt_regs(current);
+	struct slop_cb cb = { .sleepable = true };
+	struct slop_regs sr;
+	struct slop_insn in;
+	u8 code[16];
+	size_t n;
+	int rc;
+
+	if ((current->flags & PF_EXITING) || regs->ip != w->ip)
+		goto out;
+
+	STAT_ADD(ST_SLOW, 1);
+	regs_to_slop(regs, &sr);
+	n = fetch_insn(&cb, sr.rip, code);
+	if (!n) {
+		STAT_ADD(ST_SEGV, 1);
+		slop_signal(SIGSEGV, SEGV_MAPERR, sr.rip);
+		goto out;
+	}
+	rc = slop_prepare(&in, &sr, code, n, &cb);
+	if (rc == SLOP_NEED_MORE) {
+		STAT_ADD(ST_SEGV, 1);
+		slop_signal(SIGSEGV, SEGV_MAPERR, sr.rip + n);
+		goto out;
+	}
+	if (rc == SLOP_UNHANDLED) {
+		/* the code changed under us: what the CPU would have done */
+		STAT_ADD(ST_PASS, 1);
+		slop_signal(SIGILL, ILL_ILLOPN, sr.rip);
+		goto out;
+	}
+	if (rc == SLOP_FAULT) {
+		STAT_ADD(ST_SEGV, 1);
+		slop_signal(SIGSEGV, SEGV_MAPERR, in.fault_addr);
+		goto out;
+	}
+	if (slop_needs_fpu(&in)) {
+		kernel_fpu_begin_mask(0);
+		rc = slop_execute(&in, &sr, slop_fx_area());
+		kernel_fpu_end();
+	} else {
+		rc = slop_execute(&in, &sr, NULL);
+	}
+	if (rc == SLOP_FPE) {
+		STAT_ADD(ST_FPE, 1);
+		slop_signal(SIGFPE, fpe_code(in.fpe_flags), sr.rip);
+		goto out;
+	}
+	if (rc != SLOP_OK)
+		goto out;
+	rc = slop_commit(&in, &sr, &cb);
+	if (rc == SLOP_FAULT) {
+		STAT_ADD(ST_SEGV, 1);
+		slop_signal(SIGSEGV, SEGV_MAPERR, in.fault_addr);
+		goto out;
+	}
+	slop_to_regs(&sr, regs);
+	STAT_ADD(ST_INSNS, 1);
+	if (regs->flags & X86_EFLAGS_TF)
+		slop_signal(SIGTRAP, TRAP_TRACE, regs->ip);
+out:
+	kfree(w);
+	if (atomic_dec_and_test(&slop_pending))
+		wake_up_var(&slop_pending);
+}
+
+static bool slop_defer(struct pt_regs *regs)
+{
+	struct slop_work *w = kmalloc(sizeof(*w), GFP_ATOMIC);
+
+	if (!w)
+		return false;
+	w->ip = regs->ip;
+	init_task_work(&w->head, slop_work_fn);
+	atomic_inc(&slop_pending);
+	if (task_work_add(current, &w->head, TWA_RESUME)) {
+		atomic_dec(&slop_pending);
+		kfree(w);
+		return false;
+	}
+	return true;
+}
+
+/* ------------------------------------------------------ fast path --- */
+
+/* Returns true if the trap was consumed. IRQs are disabled. */
+static bool slop_fast(struct pt_regs *regs)
+{
+	struct slop_cb cb = { .sleepable = false };
+	struct slop_regs sr;
+	struct slop_insn in;
+	u8 code[16];
+	u8 *fx = NULL;
+	int done = 0, rc = SLOP_UNHANDLED, limit;
+	size_t n = 0;
+
+	limit = READ_ONCE(max_batch);
+	if (limit < 1 || (regs->flags & X86_EFLAGS_TF))
+		limit = 1;
+
+	regs_to_slop(regs, &sr);
+	while (done < limit) {
+		n = fetch_insn(&cb, sr.rip, code);
+		if (!n) {
+			rc = SLOP_FAULT;
+			break;
+		}
+		rc = slop_prepare(&in, &sr, code, n, &cb);
+		if (rc == SLOP_NEED_MORE)
+			rc = SLOP_FAULT;
+		if (rc != SLOP_OK)
+			break;
+		if (slop_needs_fpu(&in) && !fx) {
+			kernel_fpu_begin_mask(0);
+			fx = slop_fx_area();
+		}
+		rc = slop_execute(&in, &sr, fx);
+		if (rc != SLOP_OK)
+			break;
+		rc = slop_commit(&in, &sr, &cb);
+		if (rc != SLOP_OK)
+			break;
+		done++;
+	}
+	if (fx)
+		kernel_fpu_end();
+
+	if (done) {
+		slop_to_regs(&sr, regs);
+		STAT_ADD(ST_TRAPS, 1);
+		STAT_ADD(ST_INSNS, done);
+		if (regs->flags & X86_EFLAGS_TF)
+			slop_signal(SIGTRAP, TRAP_TRACE, regs->ip);
+		/* a failing later instruction simply traps again */
+		return true;
+	}
+
+	switch (rc) {
+	case SLOP_FAULT:
+		/* page not present (or a real fault): retry where we can sleep */
+		if (slop_defer(regs)) {
+			STAT_ADD(ST_TRAPS, 1);
+			return true;
+		}
+		return false;
+	case SLOP_FPE:
+		STAT_ADD(ST_TRAPS, 1);
+		STAT_ADD(ST_FPE, 1);
+		slop_signal(SIGFPE, fpe_code(in.fpe_flags), regs->ip);
+		return true;
+	default:
+		STAT_ADD(ST_PASS, 1);
+		log_ud(regs, code, n);
+		return false;
+	}
+}
+
+static int slop_die_notify(struct notifier_block *nb, unsigned long val, void *data)
+{
+	struct die_args *args = data;
+
+	if (val != DIE_TRAP || args->trapnr != X86_TRAP_UD)
+		return NOTIFY_DONE;
+	if (!user_mode(args->regs))
+		return NOTIFY_DONE;
+	return slop_fast(args->regs) ? NOTIFY_STOP : NOTIFY_DONE;
+}
+
+static struct notifier_block slop_nb = {
+	.notifier_call = slop_die_notify,
+};
+
+/* ------------------------------------- experimental CPUID override --- */
+
+/*
+ * AMD K8 (rev F+) / K10 / family 11h-14h have MSRC001_1004 "CPUID features"
+ * whose upper half is returned in CPUID(1).ECX.  Setting bits there makes
+ * user space believe the CPU has SSSE3/SSE4.1/SSE4.2; the instructions then
+ * trap and are emulated.  The kernel's own (cached) feature view is not
+ * affected.  Applied on every online CPU, verified with CPUID, undone on
+ * offline/unload.
+ */
+#define MSR_AMD_CPUID_FEATURES 0xc0011004
+#define FAKE_ECX_BITS (BIT(9) | BIT(19) | BIT(20)) /* SSSE3 SSE4.1 SSE4.2 */
+
+static DEFINE_PER_CPU(u64, cpuid_saved);
+static DEFINE_PER_CPU(bool, cpuid_changed);
+static enum cpuhp_state cpuid_hp_state;
+static atomic_t cpuid_ok_cpus = ATOMIC_INIT(0);
+
+static int fake_cpuid_online(unsigned int cpu)
+{
+	u64 old, new;
+	u32 eax, ebx, ecx, edx;
+
+	if (rdmsrq_safe(MSR_AMD_CPUID_FEATURES, &old))
+		return 0;
+	new = old | ((u64)FAKE_ECX_BITS << 32);
+	if (new == old || wrmsrq_safe(MSR_AMD_CPUID_FEATURES, new))
+		return 0;
+	cpuid(1, &eax, &ebx, &ecx, &edx);
+	if ((ecx & FAKE_ECX_BITS) != FAKE_ECX_BITS) {
+		wrmsrq_safe(MSR_AMD_CPUID_FEATURES, old);
+		return 0;
+	}
+	this_cpu_write(cpuid_saved, old);
+	this_cpu_write(cpuid_changed, true);
+	atomic_inc(&cpuid_ok_cpus);
+	return 0;
+}
+
+static int fake_cpuid_offline(unsigned int cpu)
+{
+	if (this_cpu_read(cpuid_changed)) {
+		wrmsrq_safe(MSR_AMD_CPUID_FEATURES, this_cpu_read(cpuid_saved));
+		this_cpu_write(cpuid_changed, false);
+		atomic_dec(&cpuid_ok_cpus);
+	}
+	return 0;
+}
+
+static void fake_cpuid_init(void)
+{
+	int ret;
+
+	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD ||
+	    boot_cpu_data.x86 < 0xf || boot_cpu_data.x86 > 0x14) {
+		pr_warn("fake_cpuid: only supported on AMD family 0Fh-14h, ignoring\n");
+		return;
+	}
+	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "slopinator:cpuid",
+				fake_cpuid_online, fake_cpuid_offline);
+	if (ret < 0) {
+		pr_warn("fake_cpuid: cpuhp setup failed: %d\n", ret);
+		return;
+	}
+	cpuid_hp_state = ret;
+	pr_info("fake_cpuid: CPUID override active on %d CPU(s)\n",
+		atomic_read(&cpuid_ok_cpus));
+}
+
+static void fake_cpuid_exit(void)
+{
+	if (cpuid_hp_state > 0)
+		cpuhp_remove_state(cpuid_hp_state);
+}
+
+/* ------------------------------------------------------------ init --- */
+
+static int __init slop_init(void)
+{
+	int ret;
+
+	if (!boot_cpu_has(X86_FEATURE_FXSR) || !boot_cpu_has(X86_FEATURE_XMM2)) {
+		pr_err("CPU without FXSR/SSE2 is not supported\n");
+		return -ENODEV;
+	}
+	ret = register_die_notifier(&slop_nb);
+	if (ret)
+		return ret;
+	if (fake_cpuid)
+		fake_cpuid_init();
+	pr_info("loaded (SSSE3/SSE4.1/SSE4.2%s%s emulation, batch %d)\n",
+		boot_cpu_has(X86_FEATURE_POPCNT) ? "" : "/POPCNT",
+		boot_cpu_has(X86_FEATURE_MOVBE) ? "" : "/MOVBE", max_batch);
+	return 0;
+}
+
+static void __exit slop_exit(void)
+{
+	fake_cpuid_exit();
+	unregister_die_notifier(&slop_nb);	/* includes synchronize_rcu() */
+	/* deferred work items run module code: wait for them */
+	wait_var_event(&slop_pending, !atomic_read(&slop_pending));
+	pr_info("unloaded\n");
+}
+
+module_init(slop_init);
+module_exit(slop_exit);
