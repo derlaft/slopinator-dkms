@@ -7,7 +7,7 @@ mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>
 mount -t tmpfs tmp /tmp
 cd /t
 R() { echo "RESULT $1: $2"; }
-TESTS=$(echo "${TESTS:-nomod,load,edge,uprobe,chain,fuzz64,fuzz32,cmp64,cmp32,zstd,stats,unload}" | tr , " ")
+TESTS=$(echo "${TESTS:-nomod,load,edge,uprobe,chain,fuzz64,fuzz32,cmp64,cmp32,zstd,profile,stats,unload}" | tr , " ")
 N=${FUZZN:-400000}
 
 t_nomod() {
@@ -74,6 +74,13 @@ t_uprobe() {
 	echo 0 > $T/events/slop/up/enable; echo > $T/uprobe_events
 	echo "uprobe hits: $hits"
 	[ $rc = 0 ] && [ "$hits" = 1000 ] && R uprobe PASS || R uprobe FAIL
+}
+t_profile() {
+	P=/sys/module/slopinator/parameters
+	echo 1 > $P/profile; echo > $P/hot
+	./zstd-v2 -q -3 -c data.bin > /dev/null
+	echo 0 > $P/profile; cat $P/hot | head -8
+	grep -q "zstd-v2" $P/hot && R profile PASS || R profile FAIL
 }
 t_stats() { cat /sys/module/slopinator/parameters/stats | tr "\n" " "; echo; }
 t_unload() {

@@ -32,6 +32,7 @@
 #include <linux/sched/task_stack.h>
 #include <linux/signal.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/task_work.h>
 #include <linux/uaccess.h>
 #include <linux/cpuhotplug.h>
@@ -107,6 +108,104 @@ static int stats_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops stats_ops = { .get = stats_get };
 module_param_cb(stats, &stats_ops, NULL, 0444);
 MODULE_PARM_DESC(stats, "Emulation statistics");
+
+/* -------------------------------------------------------- profiler --- */
+
+/*
+ * Optional trap profiler: with profile=1 every 64th trap records (comm, ip,
+ * code bytes) in a ring; reading "hot" lists the most frequent sites.  Off
+ * by default; when off it costs one predictable branch per trap.
+ */
+static bool profile;
+module_param(profile, bool, 0644);
+MODULE_PARM_DESC(profile, "Sample trapping instructions (see the hot parameter)");
+
+#define PROF_N 2048
+#define PROF_EVERY 64
+struct prof_ent {
+	u64 ip;
+	char comm[TASK_COMM_LEN];
+	u8 code[8];
+};
+static struct prof_ent prof_ring[PROF_N];
+static atomic_t prof_idx = ATOMIC_INIT(0);
+static DEFINE_PER_CPU(u32, prof_tick);
+
+static void prof_sample(u64 ip, const u8 *code, size_t n)
+{
+	struct prof_ent *e;
+
+	if (likely(!READ_ONCE(profile)) || (this_cpu_inc_return(prof_tick) % PROF_EVERY))
+		return;
+	e = &prof_ring[(unsigned int)atomic_inc_return(&prof_idx) % PROF_N];
+	e->ip = ip;
+	memcpy(e->comm, current->comm, TASK_COMM_LEN);
+	memset(e->code, 0, sizeof(e->code));
+	memcpy(e->code, code, min_t(size_t, n, sizeof(e->code)));
+}
+
+static int prof_cmp(const void *a, const void *b)
+{
+	const struct prof_ent *x = a, *y = b;
+	int c = memcmp(x->comm, y->comm, TASK_COMM_LEN);
+
+	if (c)
+		return c;
+	return x->ip < y->ip ? -1 : x->ip > y->ip;
+}
+
+static int hot_get(char *buf, const struct kernel_param *kp)
+{
+	struct prof_ent *v;
+	u32 *cnt;
+	int n = min_t(int, atomic_read(&prof_idx), PROF_N), u = 0, len = 0;
+
+	if (!n)
+		return sysfs_emit(buf, "no samples (echo 1 > /sys/module/slopinator/parameters/profile)\n");
+	v = kvmalloc_array(n, sizeof(*v), GFP_KERNEL);
+	cnt = kvmalloc_array(n, sizeof(*cnt), GFP_KERNEL);
+	if (!v || !cnt) {
+		kvfree(v);
+		kvfree(cnt);
+		return -ENOMEM;
+	}
+	memcpy(v, prof_ring, n * sizeof(*v));
+	sort(v, n, sizeof(*v), prof_cmp, NULL);
+	for (int i = 0; i < n; i++) {	/* unique sites, counted */
+		if (u && !prof_cmp(&v[u - 1], &v[i])) {
+			cnt[u - 1]++;
+			continue;
+		}
+		v[u] = v[i];
+		cnt[u++] = 1;
+	}
+	len += sysfs_emit_at(buf, len, "%d samples (1 per %d traps), %d sites; top:\n", n, PROF_EVERY, u);
+	for (int k = 0; k < 30 && len < PAGE_SIZE - 128; k++) {
+		int best = -1;
+
+		for (int i = 0; i < u; i++)
+			if (cnt[i] && (best < 0 || cnt[i] > cnt[best]))
+				best = i;
+		if (best < 0)
+			break;
+		len += sysfs_emit_at(buf, len, "%5u %-16.16s %016llx %8ph\n", cnt[best],
+				     v[best].comm, v[best].ip, v[best].code);
+		cnt[best] = 0;
+	}
+	kvfree(v);
+	kvfree(cnt);
+	return len;
+}
+
+static int hot_set(const char *val, const struct kernel_param *kp)
+{
+	atomic_set(&prof_idx, 0);	/* any write clears the samples */
+	return 0;
+}
+
+static const struct kernel_param_ops hot_ops = { .get = hot_get, .set = hot_set };
+module_param_cb(hot, &hot_ops, NULL, 0644);
+MODULE_PARM_DESC(hot, "Most frequent trapping sites (needs profile=1); write to clear");
 
 /* ---------------------------------------------- core callbacks (C ABI) --- */
 
@@ -564,6 +663,8 @@ refetch:
 		}
 		if (rc != SLOP_OK)
 			break;
+		if (!done)
+			prof_sample(sr.rip, win + off, wlen - off);
 		usage = slop_fpu_usage(&in);
 		if (usage && !fx && !(usage & SLOP_FPU_IMAGE) &&
 		    !test_thread_flag(TIF_NEED_FPU_LOAD)) {

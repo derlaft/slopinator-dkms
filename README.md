@@ -77,6 +77,16 @@ POPCNT/MOVBE are only emulated if the CPU lacks them; K10 has POPCNT.
   (#UD left as SIGILL), `sigfpe`, `sigsegv`, `fpu_live` (SSE instructions
   emulated directly on the live registers) and `fpu_image` (traps that needed
   a full FPU state save/restore: MMX forms, DPPS/DPPD).
+- `profile` (default 0) and `hot`: with `profile=1`, every 64th trap is
+  sampled; `cat hot` lists the most frequent trapping sites (program, address,
+  instruction bytes). Write anything to `hot` to clear it. Useful to see what
+  a slow game is doing:
+
+  ```bash
+  echo 1 | sudo tee /sys/module/slopinator/parameters/profile
+  # ... play for a minute ...
+  cat /sys/module/slopinator/parameters/hot
+  ```
 - `fake_cpuid` (default 0, **experimental**, load-time only): see below.
 
 ## CPUID: programs that check before using SSE4
