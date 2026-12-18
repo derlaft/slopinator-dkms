@@ -24,28 +24,34 @@ t_chain() {
 	./stress chain 4 3000 > /tmp/chain.out 2>&1
 	diff /tmp/chain.out chain.expected && R chain PASS || { cat /tmp/chain.out; R chain FAIL; }
 }
+SKIP=; grep -q -w popcnt /proc/cpuinfo && SKIP=popcnt
 # Replay against results recorded on a real SSE4.2 CPU.  NOTE: QEMU TCG's
 # SSE arithmetic doesn't model all MXCSR flags exactly, so DPPS/DPPD (which
 # use the real MULPS/ADDPS unit) can differ under TCG; see cmp64/cmp32.
+# TCG: DPPS/DPPD flags (above); popcnt when the CPU has it natively (QEMU's
+# own popcnt, not the module, mishandles 66+REX.W).
+TOL=dpps,dppd,$SKIP
 t_fuzz64() {
-	./fuzz64 $N 777 play rec64.bin >/tmp/f64 2>&1; rc=$?
+	FUZZ_TOLERATE=$TOL ./fuzz64 $N 777 play rec64.bin >/tmp/f64 2>&1; rc=$?
 	grep -v "REPLAY MISMATCH" /tmp/f64 | tail -12
 	[ $rc = 0 ] && R fuzz64 PASS || { grep "REPLAY MISMATCH" /tmp/f64 | head -5; R fuzz64 FAIL; }
 }
 t_fuzz32() {
-	./fuzz32 $N 778 play rec32.bin >/tmp/f32 2>&1; rc=$?
+	FUZZ_TOLERATE=$TOL ./fuzz32 $N 778 play rec32.bin >/tmp/f32 2>&1; rc=$?
 	grep -v "REPLAY MISMATCH" /tmp/f32 | tail -12
 	[ $rc = 0 ] && R fuzz32 PASS || { grep "REPLAY MISMATCH" /tmp/f32 | head -5; R fuzz32 FAIL; }
 }
 # Compare mode: userspace copy of the Rust core vs. the kernel module (trap
 # path), same (virtual) FPU => must agree bit-for-bit for every instruction.
+# On CPUs with native POPCNT the module never sees it; skip it there (QEMU's
+# own popcnt mishandles 66+REX.W).
 t_cmp64() {
-	./fuzz64 ${CMPN:-200000} 4242 >/tmp/c64 2>&1; rc=$?
+	FUZZ_SKIP=$SKIP ./fuzz64 ${CMPN:-200000} 4242 >/tmp/c64 2>&1; rc=$?
 	grep -E "^(MISMATCH|\[)" /tmp/c64 | head -20; tail -1 /tmp/c64
 	[ $rc = 0 ] && R cmp64 PASS || { grep -A30 MISMATCH /tmp/c64 | head -60; R cmp64 FAIL; }
 }
 t_cmp32() {
-	./fuzz32 ${CMPN:-200000} 4243 >/tmp/c32 2>&1; rc=$?
+	FUZZ_SKIP=$SKIP ./fuzz32 ${CMPN:-200000} 4243 >/tmp/c32 2>&1; rc=$?
 	grep -E "^(MISMATCH|\[)" /tmp/c32 | head -20; tail -1 /tmp/c32
 	[ $rc = 0 ] && R cmp32 PASS || { grep -A30 MISMATCH /tmp/c32 | head -60; R cmp32 FAIL; }
 }

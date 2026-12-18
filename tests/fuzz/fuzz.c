@@ -107,6 +107,7 @@ static uint8_t *code, *slot, *mem;
 static void (*run)(struct state *);
 static sigjmp_buf jb;
 
+static const char *skip, *tolerate;
 static int last_code; static unsigned long last_ip;
 static void on_sig(int sig, siginfo_t *si, void *uc)
 {
@@ -443,6 +444,8 @@ int main(int argc, char **argv)
 	long iters = argc > 1 ? atol(argv[1]) : 1000000;
 	rs = argc > 2 ? strtoull(argv[2], 0, 0) : 0x1234567;
 	verbose = getenv("FUZZ_V") != NULL;
+	skip = getenv("FUZZ_SKIP");
+	tolerate = getenv("FUZZ_TOLERATE");
 	int mode = 0; /* 0 compare, 1 record, 2 replay */
 	FILE *rf = NULL;
 	if (argc > 4) {
@@ -457,7 +460,7 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
-	long replay_bad = 0, replay_n = 0, replay_sigill = 0;
+	long replay_bad = 0, replay_n = 0, replay_sigill = 0, replay_tol = 0;
 	if (!rs)
 		rs = 1;
 
@@ -511,6 +514,10 @@ int main(int argc, char **argv)
 		fill(mem_init, MEM_SIZE);
 
 		if (!generate(&g, &init))
+			continue;
+		/* FUZZ_SKIP=name,name: skip templates (e.g. popcnt when the CPU
+		 * has it natively, so the module never sees it) */
+		if (skip && strstr(skip, T[g.ti].name))
 			continue;
 		memset(slot, 0x90, 16);
 		memcpy(slot, g.b, g.len);
@@ -598,7 +605,12 @@ int main(int argc, char **argv)
 				if (sig == SIGILL)
 					replay_sigill++;
 				if (e != h) {
-					replay_bad++;
+					/* FUZZ_TOLERATE=name,..: report but don't fail (known
+					 * QEMU TCG inexactness, see tests/vm/init.sh) */
+					if (tolerate && strstr(tolerate, T[g.ti].name))
+						replay_tol++;
+					else
+						replay_bad++;
 					st[g.ti].mism++;
 					if (replay_bad <= 20) {
 						printf("REPLAY MISMATCH it=%ld [%s] sig=%d expected=%s insn:", it, T[g.ti].name, sig,
@@ -712,7 +724,8 @@ int main(int argc, char **argv)
 		for (int i = 0; i < NT; i++)
 			if (st[i].mism)
 				printf("  %-16s %u mismatches\n", T[i].name, st[i].mism);
-		printf("replayed %ld instructions (%ld raised SIGILL): %ld mismatches\n", replay_n, replay_sigill, replay_bad);
+		printf("replayed %ld instructions (%ld raised SIGILL): %ld mismatches, %ld tolerated\n",
+		       replay_n, replay_sigill, replay_bad, replay_tol);
 		return replay_bad != 0;
 	}
 	printf("%-16s %9s %6s %8s %8s %8s %6s\n", "insn", "ok", "mism", "ud-both", "hwUD-emu", "emu-decl", "fpe");
