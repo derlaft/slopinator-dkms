@@ -110,15 +110,11 @@ consecutive instructions.
 Code that uses SSE4 only occasionally (startup checks, a few CRC32 or
 PCMPxSTRx string calls, scattered ROUNDSS) runs essentially at full speed.
 Code that runs SSE4 in its innermost hot loops becomes slow: emulated
-software can't beat the hardware it is replacing. Example, under QEMU TCG
-(not representative of real hardware):
+software can't beat the hardware it is replacing.
 
-| Workload | Time |
-|----------|------|
-| zstd -3 on 6 MB, `-march=x86-64` build | 1.5 s |
-| zstd -3 on 6 MB, `-march=x86-64-v2` build, emulated | 2.0 s |
-
-Both produce bit-identical output.
+The tests only ran under QEMU TCG, where timings are meaningless (the same
+zstd benchmark varied by 2x between runs). There are no real Athlon II numbers
+yet: check `stats` to see how many traps a game takes.
 
 ## Limitations
 
