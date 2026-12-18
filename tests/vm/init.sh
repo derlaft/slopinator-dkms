@@ -57,6 +57,7 @@ t_zstd() {
 	./zstd-v2 -q -3 -c data.bin >/dev/null; s2=$(date +%s%N)
 	echo "zstd -3 time: v1 $(( (s1-s0)/1000000 )) ms, v2 (emulated) $(( (s2-s1)/1000000 )) ms"
 }
+t_dump() { FUZZ_DUMP=${DUMPIT:-2} ./fuzz32 $((${DUMPIT:-2}+1)) 778 play rec32.bin | sed -n '/DUMP/,/fsw/p'; }
 t_stats() { cat /sys/module/slopinator/parameters/stats; }
 t_unload() {
 	rmmod slopinator && R rmmod PASS || R rmmod FAIL
@@ -73,4 +74,4 @@ for t in $TESTS; do
 done
 echo "=== done"
 echo o > /proc/sysrq-trigger
-sleep 5
+while :; do sleep 60; done

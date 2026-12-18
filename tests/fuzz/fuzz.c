@@ -549,7 +549,7 @@ int main(int argc, char **argv)
 		if (sig == 0)
 			run(&hw);
 		/* the stub leaves the random MXCSR loaded: restore a sane one */
-		{ unsigned m = 0x1f80; __asm__ volatile("ldmxcsr %0" :: "m"(m)); }
+		{ unsigned m = 0x1f80; __asm__ volatile("ldmxcsr %0\n\tfninit" :: "m"(m)); }
 #ifndef __x86_64__
 		for (int i = 0; i < 8; i++)
 			hw.gpr[i] &= 0xffffffff;

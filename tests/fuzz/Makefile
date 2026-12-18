@@ -8,6 +8,6 @@ $(R)/target/i686-unknown-linux-gnu/release/libslopemu.a: $(wildcard $(R)/src/*.r
 fuzz64: fuzz.c $(R)/target/x86_64-unknown-linux-gnu/release/libslopemu.a
 	$(CC) -O2 -g -Wall -static -o $@ $^
 fuzz32: fuzz.c $(R)/target/i686-unknown-linux-gnu/release/libslopemu.a
-	$(CC) -m32 -O2 -g -Wall -static -o $@ $^
+	$(CC) -m32 -msse2 -mfpmath=sse -O2 -g -Wall -static -o $@ $^
 clean:
 	rm -f fuzz64 fuzz32
