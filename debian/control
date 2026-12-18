@@ -1,0 +1,19 @@
+Source: slopinator
+Section: kernel
+Priority: optional
+Maintainer: slopinator maintainers <slopinator@localhost>
+Build-Depends: debhelper-compat (= 13), dh-dkms
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/derlaft/slopinator-dkms
+
+Package: slopinator-dkms
+Architecture: all
+Depends: ${misc:Depends}, dkms, rustc, rust-src, gcc, make
+Recommends: linux-headers-amd64 | linux-headers-siduction-amd64
+Description: SSSE3/SSE4.1/SSE4.2 emulation for older x86-64 CPUs (DKMS)
+ Kernel module that catches invalid-opcode traps from user space and
+ emulates SSSE3, SSE4.1, SSE4.2, POPCNT and MOVBE instructions in software,
+ so programs built for x86-64-v2 run on CPUs such as the AMD Athlon II
+ (K10). The emulation core is written in Rust and built without requiring
+ Rust support in the kernel.

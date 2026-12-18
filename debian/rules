@@ -1,0 +1,19 @@
+#!/usr/bin/make -f
+VERSION := $(shell dpkg-parsechangelog -SVersion | sed 's/-[^-]*$$//')
+DEST := debian/slopinator-dkms/usr/src/slopinator-$(VERSION)
+
+%:
+	dh $@ --with dkms
+
+# Nothing to build here: DKMS builds the module for each installed kernel.
+override_dh_auto_configure override_dh_auto_build override_dh_auto_test override_dh_auto_install override_dh_auto_clean:
+
+override_dh_install:
+	mkdir -p $(DEST)/rust
+	cp -r Kbuild Makefile include src $(DEST)/
+	cp -r rust/src rust/kbuild $(DEST)/rust/
+	install -D -m644 debian/modules-load.conf debian/slopinator-dkms/usr/lib/modules-load.d/slopinator.conf
+	install -D -m644 debian/modprobe.conf debian/slopinator-dkms/usr/lib/modprobe.d/slopinator.conf
+
+override_dh_dkms:
+	dh_dkms -V $(VERSION)

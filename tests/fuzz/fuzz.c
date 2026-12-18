@@ -8,7 +8,13 @@
  * Builds as a 64-bit binary (64-bit mode) and as a 32-bit binary
  * (compatibility mode semantics, 8 XMM registers, no REX).
  *
- *   fuzz [iterations] [seed] [-v]
+ *   fuzz [iterations] [seed]                 compare emulator vs this CPU
+ *   fuzz iterations seed rec FILE            record hashes of CPU results
+ *   fuzz iterations seed play FILE           re-run, compare with FILE
+ *
+ * rec/play are for validating the kernel module: record on a CPU that has
+ * the instructions, replay on one that doesn't (every instruction traps and
+ * is emulated by the module).  FUZZ_V=1 for verbose output.
  */
 #define _GNU_SOURCE
 #include <setjmp.h>
@@ -436,7 +442,22 @@ int main(int argc, char **argv)
 {
 	long iters = argc > 1 ? atol(argv[1]) : 1000000;
 	rs = argc > 2 ? strtoull(argv[2], 0, 0) : 0x1234567;
-	verbose = argc > 3;
+	verbose = getenv("FUZZ_V") != NULL;
+	int mode = 0; /* 0 compare, 1 record, 2 replay */
+	FILE *rf = NULL;
+	if (argc > 4) {
+		mode = !strcmp(argv[3], "rec") ? 1 : !strcmp(argv[3], "play") ? 2 : -1;
+		if (mode < 0) {
+			fprintf(stderr, "bad mode\n");
+			return 2;
+		}
+		rf = fopen(argv[4], mode == 1 ? "wb" : "rb");
+		if (!rf) {
+			perror(argv[4]);
+			return 2;
+		}
+	}
+	long replay_bad = 0, replay_n = 0, replay_sigill = 0;
 	if (!rs)
 		rs = 1;
 
@@ -497,13 +518,15 @@ int main(int argc, char **argv)
 		/* ---- emulator ---- */
 		memcpy(mem, mem_init, MEM_SIZE);
 		em = init;
+		int rc = SLOP_OK;
+		struct slop_insn in;
+		if (mode == 0) {
 		struct slop_regs r = {0};
 		memcpy(r.gpr, em.gpr, sizeof(r.gpr));
 		r.rip = (uint64_t)(uintptr_t)slot;
 		r.rflags = em.rflags;
 		r.mode64 = MODE64;
-		struct slop_insn in;
-		int rc = slop_prepare(&in, &r, slot, 16, 0);
+		rc = slop_prepare(&in, &r, slot, 16, 0);
 		if (rc == SLOP_OK)
 			rc = slop_execute(&in, &r, em.fx);
 		if (rc == SLOP_OK)
@@ -515,6 +538,7 @@ int main(int argc, char **argv)
 			for (int i = 0; i < g.len; i++) printf(" %02x", g.b[i]);
 			printf("\n");
 			continue;
+		}
 		}
 
 		/* ---- hardware ---- */
@@ -530,6 +554,58 @@ int main(int argc, char **argv)
 		for (int i = 0; i < 8; i++)
 			hw.gpr[i] &= 0xffffffff;
 #endif
+		if (mode) {
+			/* hash the architecturally visible outcome */
+			uint64_t h = 1469598103934665603ull;
+#define HB(p, n) for (size_t k_ = 0; k_ < (size_t)(n); k_++) { h ^= ((const uint8_t *)(p))[k_]; h *= 1099511628211ull; }
+			if (sig == SIGSEGV || sig == SIGBUS) {
+				h = 1; /* skipped */
+			} else if (sig) {
+				h = 2 + sig;
+			} else {
+				for (int i = 0; i < NGPR; i++)
+					if (i != 4)
+						HB(&hw.gpr[i], 8);
+				uint64_t fl = hw.rflags & 0x8d5;
+				HB(&fl, 8);
+				HB(hw.fx + 160, MODE64 ? 256 : 128);
+				HB(hw.fx + 24, 4);
+				uint16_t top = *(uint16_t *)(hw.fx + 2) & 0x3800;
+				HB(&top, 2);
+				HB(hw.fx + 4, 1);
+				for (int i = 0; i < 8; i++)
+					HB(hw.fx + 32 + 16 * i, 10);
+				HB(mem, MEM_SIZE);
+			}
+			if (mode == 1) {
+				fwrite(&h, 8, 1, rf);
+			} else {
+				uint64_t e;
+				if (fread(&e, 8, 1, rf) != 1) {
+					fprintf(stderr, "replay file too short\n");
+					return 2;
+				}
+				if (e == 1 || h == 1)
+					continue;
+				replay_n++;
+				if (sig == SIGILL)
+					replay_sigill++;
+				if (e != h) {
+					replay_bad++;
+					if (replay_bad <= 20) {
+						printf("REPLAY MISMATCH it=%ld [%s] sig=%d expected=%s insn:", it, T[g.ti].name, sig,
+						       e < 16 ? "signal" : "state");
+						for (int i = 0; i < g.len; i++) printf(" %02x", g.b[i]);
+						printf("\n");
+						if (verbose) {
+							dump("init", &init);
+							dump("got ", &hw);
+						}
+					}
+				}
+			}
+			continue;
+		}
 		struct stat_ *S = &st[g.ti];
 		if (sig == SIGSEGV || sig == SIGBUS) {
 			segv++;
@@ -619,6 +695,15 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (mode == 1) {
+		fclose(rf);
+		printf("recorded %ld iterations\n", iters);
+		return 0;
+	}
+	if (mode == 2) {
+		printf("replayed %ld instructions (%ld raised SIGILL): %ld mismatches\n", replay_n, replay_sigill, replay_bad);
+		return replay_bad != 0;
+	}
 	printf("%-16s %9s %6s %8s %8s %8s %6s\n", "insn", "ok", "mism", "ud-both", "hwUD-emu", "emu-decl", "fpe");
 	for (int i = 0; i < NT; i++)
 		printf("%-16s %9u %6u %8u %8u %8u %6u\n", T[i].name, st[i].ok, st[i].mism, st[i].ud_both,
