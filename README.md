@@ -32,6 +32,10 @@ The script:
 
 The module is loaded automatically at boot (`/usr/lib/modules-load.d`).
 
+Documentation is installed as man pages: `man 7 slopinator` (overview,
+parameters, statistics, CPUID faking), `man 5 slopinator.conf` (module
+options) and `man 1 slopinator-trapbench`.
+
 Build requirements (pulled in by the package): `dkms`, `rustc`, `rust-src`,
 `gcc`, `make`, and `linux-headers-$(uname -r)`. Keep the headers
 meta-package for your kernel flavour installed, so DKMS can rebuild the module
@@ -154,7 +158,9 @@ If something fails, send:
 - the stats output
 - for a game, its Proton log (`PROTON_LOG=1`)
 
-To measure the real per-instruction cost on your machine:
+To measure the real per-instruction cost on your machine, run
+`slopinator-trapbench` (installed by the package; it compiles
+`/usr/share/slopinator/trapbench.c` on first use). From a source tree:
 
 ```bash
 gcc -O2 -o trapbench tests/bench/trapbench.c && ./trapbench

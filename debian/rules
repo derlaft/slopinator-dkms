@@ -14,6 +14,8 @@ override_dh_install:
 	cp -r rust/src rust/kbuild $(DEST)/rust/
 	install -D -m644 debian/modules-load.conf debian/slopinator-dkms/usr/lib/modules-load.d/slopinator.conf
 	install -D -m644 debian/modprobe.conf debian/slopinator-dkms/usr/lib/modprobe.d/slopinator.conf
+	install -D -m644 tests/bench/trapbench.c debian/slopinator-dkms/usr/share/slopinator/trapbench.c
+	install -D -m755 scripts/slopinator-trapbench debian/slopinator-dkms/usr/bin/slopinator-trapbench
 
 override_dh_dkms:
 	dh_dkms -V $(VERSION)

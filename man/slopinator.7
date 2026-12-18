@@ -1,0 +1,301 @@
+.\" SPDX-License-Identifier: GPL-2.0
+.TH SLOPINATOR 7 2026-12-18 "slopinator 0.1.0" "Miscellaneous Information"
+.nh
+.SH NAME
+slopinator \- SSSE3, SSE4.1, SSE4.2 and MOVBE emulation for older x86\-64 CPUs
+.SH SYNOPSIS
+.B modprobe slopinator
+.RI [ parameter = value " ...]"
+.PP
+.B /sys/module/slopinator/parameters/
+.SH DESCRIPTION
+.B slopinator
+is a Linux kernel module that lets programs built for the
+.B x86\-64\-v2
+level run on processors that lack some of its instructions, such as the
+AMD Athlon\ II, Phenom\ II and other family\ 10h (K10) CPUs.
+.PP
+When a user program executes an instruction the CPU does not implement, the
+CPU raises an invalid\-opcode exception (#UD).
+Normally the kernel turns that into
+.BR SIGILL ,
+and the program dies with \(lqIllegal instruction\(rq.
+With
+.B slopinator
+loaded, the exception is intercepted first: if the instruction is one the
+module knows, it is emulated in software, the program's registers and memory
+are updated exactly as the real instruction would have done, and the program
+continues after it, unaware that anything happened.
+Instructions that follow directly and are also missing are emulated in the
+same trap (see
+.BR max_batch ).
+.PP
+Instructions the CPU does implement always run natively and never involve the
+module.
+On an Athlon\ II, for example, POPCNT is native, while SSSE3, SSE4.1, SSE4.2
+and MOVBE are emulated.
+.PP
+The emulator core is written in Rust and is built together with the module by
+DKMS; the kernel itself does not need Rust support.
+.SS Emulated instructions
+.TP
+.B SSSE3
+PSHUFB, PHADDW, PHADDD, PHADDSW, PMADDUBSW, PHSUBW, PHSUBD, PHSUBSW,
+PSIGNB/W/D, PMULHRSW, PABSB/W/D, PALIGNR (XMM and MMX forms).
+.TP
+.B SSE4.1
+PBLENDVB, BLENDVPS, BLENDVPD, PTEST, PMOVSX*, PMOVZX*, PMULDQ, PCMPEQQ,
+MOVNTDQA, PACKUSDW, PMINSB/SD/UW/UD, PMAXSB/SD/UW/UD, PMULLD, PHMINPOSUW,
+ROUNDPS/PD/SS/SD, BLENDPS/PD, PBLENDW, PEXTRB/W/D/Q, EXTRACTPS,
+PINSRB/D/Q, INSERTPS, DPPS, DPPD, MPSADBW.
+.TP
+.B SSE4.2
+PCMPGTQ, PCMPESTRI, PCMPESTRM, PCMPISTRI, PCMPISTRM, CRC32 (all operand sizes).
+.TP
+.B Other
+POPCNT and MOVBE, if the CPU lacks them.
+.PP
+Results, flags and MXCSR exception flags follow the Intel SDM, including
+denormal handling (DAZ/FTZ), rounding modes and unmasked SIMD floating\-point
+exceptions.
+Memory accesses honour FS/GS segment overrides.
+Both 64\-bit and 32\-bit (compat mode) processes are supported.
+.SS Behaviour visible to programs
+.IP \(bu 2
+A fault on an emulated memory access delivers
+.B SIGSEGV
+with the faulting address in
+.IR si_addr ,
+as the CPU would.
+If the page is merely not present yet (swapped out, not yet touched), the
+instruction is completed after the page is faulted in.
+.IP \(bu
+An unmasked SIMD floating\-point exception delivers
+.B SIGFPE
+with the matching
+.I si_code
+(FPE_FLTINV, FPE_FLTDIV, FPE_FLTOVF, FPE_FLTUND, FPE_FLTRES).
+.IP \(bu
+Single\-stepping (the trap flag, as used by debuggers) and uprobes on an
+emulated instruction behave as for a native one.
+.IP \(bu
+Unknown instructions (for example AVX) are left alone: the program receives
+.B SIGILL
+as usual.
+.SH PARAMETERS
+Parameters can be given on the
+.B modprobe
+command line, in
+.BR slopinator.conf (5),
+or, where noted, changed at run time by writing to
+.IR /sys/module/slopinator/parameters/ name.
+.TP
+.BR max_batch = \fIN\fR " (default 32, writable)"
+Emulate up to
+.I N
+consecutive missing instructions per trap (clamped to 1\(en64).
+.B 1
+disables batching.
+.TP
+.BR log_unhandled = \fIbool\fR " (default 0, writable)"
+Log, rate limited, each user #UD trap that is not emulated, with the program
+name, address and instruction bytes.
+Useful to find out why a program still dies with SIGILL.
+.TP
+.BR profile = \fIbool\fR " (default 0, writable)"
+Sample every 64th trap (program, address, instruction bytes) for the
+.B hot
+report.
+When off it costs nothing measurable.
+.TP
+.BR fake_cpuid = \fIbool\fR " (default 0, load time only)"
+.B Experimental.
+On AMD family 10h\(en14h CPUs, make the
+.B CPUID
+instruction report SSSE3, SSE4.1 and SSE4.2 on every core, by setting the
+CPUID override MSR (C001_1004).
+Programs that check CPUID before using these instructions, including Wine
+and Proton games, Android (Waydroid) and static binaries, then take their
+SSE4 code paths, which the module emulates.
+See
+.B CPUID FAKING
+below before using it.
+.SH SYSFS INTERFACE
+.TP
+.I /sys/module/slopinator/parameters/stats
+Read\-only counters since the module was loaded, one per line:
+.RS
+.TP 12
+.B traps
+#UD traps handled.
+.TQ
+.B insns
+Instructions emulated (more than
+.B traps
+when batching helped).
+.TQ
+.B slowpath
+Instructions completed after faulting in a page.
+.TQ
+.B passed
+Traps not emulated (left as SIGILL).
+.TQ
+.B sigfpe
+SIGFPE signals delivered for unmasked SIMD exceptions.
+.TQ
+.B sigsegv
+SIGSEGV signals delivered for bad memory operands.
+.TQ
+.B fpu_live
+SSE instructions emulated directly on the live CPU registers (the fast case).
+.TQ
+.B fpu_image
+Traps that needed a full FPU state save and restore (MMX forms of SSSE3).
+.RE
+.TP
+.I /sys/module/slopinator/parameters/hot
+With
+.B profile=1
+enabled, reading lists the most frequent trapping sites:
+sample count, program name, address and the first instruction bytes.
+Writing anything to it clears the samples.
+.SH CPUID FAKING
+Many programs check CPUID and refuse to start, or choose a different code
+path, when SSE4.2 is not reported.
+Emulation alone does not change what CPUID reports;
+.B fake_cpuid=1
+does.
+Points to be aware of:
+.IP \(bu 2
+It is system\-wide: every program sees the new flags.
+.B glibc
+then selects SSSE3/SSE4 versions of common functions (even
+.BR memcpy (3)
+on K10), which all trap and make ordinary programs much slower.
+Keep glibc on its baseline routines with
+.RS
+.IP
+.B GLIBC_TUNABLES=glibc.cpu.hwcaps=\-SSSE3,\-SSE4_1,\-SSE4_2
+.RE
+.IP
+set globally or per program (for Steam:
+.BI "GLIBC_TUNABLES=" ... " %command%"
+in the launch options).
+Other runtimes (Android's bionic, game engines) may do the same without
+such a switch.
+.IP \(bu
+Only use it for programs that do not start otherwise.
+Programs that have a non\-SSE4 fallback get slower with it.
+.IP \(bu
+.I /proc/cpuinfo
+keeps showing the real flags, and the kernel itself never uses the emulated
+instructions.
+KVM guests are not affected.
+.IP \(bu
+While it is active, the module cannot be unloaded: programs that cached the
+flags would crash.
+The override is undone before reboot and kexec, but not before a kdump crash
+kernel starts.
+.IP \(bu
+After suspend and resume, the boot CPU may report the real flags again
+until the module is reloaded.
+.SH PERFORMANCE
+Each trap costs an exception round trip, roughly several hundred to over a
+thousand CPU cycles, compared to about one cycle for a native instruction.
+Programs that use SSE4 occasionally run at full speed; programs that use it
+in their innermost loops become slow.
+Use
+.B stats
+to see the trap rate (under about 20000 traps per second is unnoticeable)
+and
+.B hot
+to see where it comes from.
+.BR slopinator\-trapbench (1)
+measures the cost per instruction on the running machine.
+Booting with
+.B mitigations=off
+makes each trap slightly cheaper but is not required.
+.SH FILES
+.TP
+.I /usr/lib/modules\-load.d/slopinator.conf
+Loads the module at boot.
+.TP
+.I /usr/lib/modprobe.d/slopinator.conf
+Package defaults (all commented out); see
+.BR slopinator.conf (5).
+.TP
+.I /etc/modprobe.d/slopinator.conf
+Local options.
+.TP
+.I /usr/src/slopinator\-*/
+Module sources, built by
+.BR dkms (8)
+for each installed kernel.
+.SH DIAGNOSTICS
+Kernel log messages
+.RB ( dmesg (1)):
+.TP
+.B "slopinator: loaded (SSSE3/SSE4.1/SSE4.2/MOVBE emulation, batch 32)"
+The module is active; the list names what will be emulated on this CPU.
+.TP
+.B "slopinator: fake_cpuid: CPUID override active on N CPU(s)"
+.I N
+should equal the number of CPUs.
+.TP
+.B "slopinator: fake_cpuid: only supported on AMD family 10h\-14h, ignoring"
+The CPU has no usable override MSR; emulation still works.
+.TP
+.B "slopinator: comm[pid]: unhandled #UD at ADDR: BYTES"
+With
+.BR log_unhandled=1 :
+an instruction the module does not emulate (often AVX).
+.SH EXAMPLES
+Check that emulation works (prints rc=0 instead of \(lqIllegal instruction\(rq):
+.PP
+.in +4n
+.EX
+printf \(aqint main(){volatile unsigned x=5;return __builtin_ia32_crc32si(0,x)==0;}\(aq |
+    gcc \-O1 \-msse4.2 \-x c \- \-o /tmp/t && /tmp/t; echo rc=$?
+cat /sys/module/slopinator/parameters/stats
+.EE
+.in
+.PP
+Find out what a slow program is doing:
+.PP
+.in +4n
+.EX
+P=/sys/module/slopinator/parameters
+echo > $P/hot; echo 1 | sudo tee $P/profile
+# ... run the program for a while ...
+cat $P/hot; echo 0 | sudo tee $P/profile
+.EE
+.in
+.PP
+Enable CPUID faking at the next boot:
+.PP
+.in +4n
+.EX
+echo \(aqoptions slopinator fake_cpuid=1\(aq |
+    sudo tee /etc/modprobe.d/slopinator.conf
+.EE
+.in
+.SH LIMITATIONS
+.IP \(bu 2
+No AVX, AVX2, FMA or BMI (x86\-64\-v3): there are no YMM registers to
+emulate them into.
+.IP \(bu
+Misaligned 16\-byte memory operands of legacy SSE instructions do not raise
+#GP; K10's misaligned SSE mode makes this harmless on that CPU family.
+.IP \(bu
+In 32\-bit processes, instructions with a 16\-bit address\-size prefix,
+and code in 16\-bit or LDT segments, are not emulated.
+.IP \(bu
+LOCK\-prefixed forms stay invalid, as on real hardware.
+.SH SEE ALSO
+.BR slopinator.conf (5),
+.BR slopinator\-trapbench (1),
+.BR modprobe (8),
+.BR modprobe.d (5),
+.BR dkms (8),
+.BR ld.so (8)
+(GLIBC_TUNABLES)

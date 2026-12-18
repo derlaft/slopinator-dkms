@@ -1,0 +1,17 @@
+#!/bin/sh
+# slopinator-trapbench: compile (once, cached) and run the trap cost
+# benchmark shipped with slopinator.  See slopinator-trapbench(1).
+set -e
+SRC=${SLOPINATOR_TRAPBENCH_SRC:-/usr/share/slopinator/trapbench.c}
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/slopinator
+BIN=$CACHE/trapbench
+CC=${CC:-cc}
+if [ ! -r "$SRC" ]; then
+	echo "slopinator-trapbench: $SRC not found" >&2
+	exit 1
+fi
+if [ ! -x "$BIN" ] || [ "$SRC" -nt "$BIN" ]; then
+	mkdir -p "$CACHE"
+	"$CC" -O2 -o "$BIN.tmp" "$SRC" && mv "$BIN.tmp" "$BIN"
+fi
+exec "$BIN" "$@"

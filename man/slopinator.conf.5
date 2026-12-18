@@ -1,0 +1,90 @@
+.\" SPDX-License-Identifier: GPL-2.0
+.TH SLOPINATOR.CONF 5 2026-12-18 "slopinator 0.1.0" "File Formats"
+.nh
+.SH NAME
+slopinator.conf \- options for the slopinator instruction emulator module
+.SH SYNOPSIS
+.I /etc/modprobe.d/slopinator.conf
+.br
+.I /usr/lib/modprobe.d/slopinator.conf
+.SH DESCRIPTION
+These are ordinary
+.BR modprobe.d (5)
+files.
+The package installs
+.I /usr/lib/modprobe.d/slopinator.conf
+with every option commented out; put local settings in
+.IR /etc/modprobe.d/slopinator.conf ,
+which takes precedence over the file of the same name in
+.IR /usr/lib .
+.PP
+Options are given on one line:
+.PP
+.in +4n
+.EX
+options slopinator \fIparameter\fP=\fIvalue\fP ...
+.EE
+.in
+.PP
+They take effect the next time the module is loaded: at boot, or with
+.PP
+.in +4n
+.EX
+sudo modprobe \-r slopinator && sudo modprobe slopinator
+.EE
+.in
+.PP
+(Unloading is refused while
+.B fake_cpuid
+is active; reboot instead.)
+.SH OPTIONS
+.TP
+.BI max_batch= N
+Emulate up to
+.I N
+(1\(en64, default 32) consecutive missing instructions per trap.
+.TP
+.BI log_unhandled= bool
+Log traps for instructions the module does not emulate (default 0).
+.TP
+.BI profile= bool
+Start with trap sampling enabled (default 0); see the
+.B hot
+report in
+.BR slopinator (7).
+.TP
+.BI fake_cpuid= bool
+Experimental: report SSSE3/SSE4.1/SSE4.2 in CPUID on AMD family 10h\(en14h
+(default 0).
+Read
+.B CPUID FAKING
+in
+.BR slopinator (7)
+first.
+.PP
+.BR max_batch ,
+.B log_unhandled
+and
+.B profile
+can also be changed at run time under
+.IR /sys/module/slopinator/parameters/ .
+.SH EXAMPLES
+Make CPUID\-checking programs (Wine/Proton games, Waydroid) use SSE4.2:
+.PP
+.in +4n
+.EX
+options slopinator fake_cpuid=1
+.EE
+.in
+.PP
+Log every instruction that still ends in SIGILL:
+.PP
+.in +4n
+.EX
+options slopinator log_unhandled=1
+.EE
+.in
+.SH SEE ALSO
+.BR slopinator (7),
+.BR modprobe.d (5),
+.BR modprobe (8)

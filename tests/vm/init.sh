@@ -82,6 +82,7 @@ t_profile() {
 	echo 0 > $P/profile; cat $P/hot | head -8
 	grep -q "zstd-v2" $P/hot && R profile PASS || R profile FAIL
 }
+t_bench() { ./trapbench 20000; }
 t_stats() { cat /sys/module/slopinator/parameters/stats | tr "\n" " "; echo; }
 t_unload() {
 	rmmod slopinator && R rmmod PASS || R rmmod FAIL

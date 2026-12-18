@@ -1,0 +1,101 @@
+.\" SPDX-License-Identifier: GPL-2.0
+.TH SLOPINATOR-TRAPBENCH 1 2026-12-18 "slopinator 0.1.0" "User Commands"
+.nh
+.SH NAME
+slopinator\-trapbench \- measure the cost of emulated instructions
+.SH SYNOPSIS
+.B slopinator\-trapbench
+.RI [ iterations ]
+.SH DESCRIPTION
+.B slopinator\-trapbench
+runs a set of SSSE3, SSE4.1, SSE4.2 and MOVBE instructions in tight loops
+and prints how many CPU cycles (time\-stamp counter ticks) each one takes,
+next to a native SSE2 instruction for scale.
+.PP
+On a CPU that lacks these instructions, with the
+.BR slopinator (7)
+module loaded, every instruction is a trap into the module, so the numbers
+are the real cost of emulation on this machine.
+The benchmark also reads the module's statistics and shows how many traps
+each test took, which tells native execution apart from emulation.
+.PP
+The benchmark is shipped as C source.
+On first use it is compiled with
+.B cc
+(or
+.BR $CC )
+and the binary is cached; it is rebuilt when the source is newer.
+.SH OPTIONS
+.TP
+.I iterations
+Loop iterations per test (default 200000, minimum 1000).
+Each test runs five times and the best run is reported.
+.TP
+.BR \-h ", " \-\-help
+Print a usage line.
+.SH OUTPUT
+A header shows the CPU model and the module's state
+.RB ( max_batch ,
+.BR fake_cpuid ),
+or that it is not loaded.
+Then, per test:
+.TP 12
+.B cycles
+TSC cycles per instruction.
+.TP
+.B traps/iter
+Traps the module handled per loop iteration:
+.B 0
+means the instruction ran natively,
+.B 1
+that it was emulated.
+The last test executes two instructions per iteration;
+.B 1
+there means both were handled in one trap (batching),
+.B 2
+one trap each.
+A dash means the module's statistics were not available.
+.PP
+If the module is not loaded and the CPU lacks an instruction, the program
+is killed with \(lqIllegal instruction\(rq at that test.
+.SH ENVIRONMENT
+.TP
+.B CC
+C compiler used to build the benchmark (default
+.BR cc ).
+.TP
+.B XDG_CACHE_HOME
+The binary is cached in
+.I $XDG_CACHE_HOME/slopinator/
+(default
+.IR ~/.cache/slopinator/ ).
+.TP
+.B SLOPINATOR_TRAPBENCH_SRC
+Use another copy of the source.
+.SH FILES
+.TP
+.I /usr/share/slopinator/trapbench.c
+The benchmark source.
+.TP
+.I ~/.cache/slopinator/trapbench
+The compiled benchmark.
+.SH EXAMPLES
+Measure with the default settings, then without batching:
+.PP
+.in +4n
+.EX
+slopinator\-trapbench
+echo 1 | sudo tee /sys/module/slopinator/parameters/max_batch
+slopinator\-trapbench
+echo 32 | sudo tee /sys/module/slopinator/parameters/max_batch
+.EE
+.in
+.SH NOTES
+The TSC runs at a fixed rate that may differ from the current core clock
+when frequency scaling is active; for stable numbers use the
+.B performance
+CPU frequency governor.
+Results from virtual machines say little about real hardware.
+.SH SEE ALSO
+.BR slopinator (7),
+.BR slopinator.conf (5)

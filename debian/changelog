@@ -1,3 +1,10 @@
+slopinator (0.1.0-4) unstable; urgency=medium
+
+  * Ship slopinator-trapbench (compiled on first use) and its source.
+  * Man pages: slopinator(7), slopinator.conf(5), slopinator-trapbench(1).
+
+ -- slopinator maintainers <slopinator@localhost>  Fri, 18 Dec 2026 13:30:00 +0000
+
 slopinator (0.1.0-3) unstable; urgency=medium
 
   * DPPS/DPPD on the live-register path (no full FPU save/restore).
