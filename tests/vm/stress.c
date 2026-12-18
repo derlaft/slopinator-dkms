@@ -382,6 +382,52 @@ static void test_xmm_preserve(void)
 	CHECK(mx_out == mx_in, "mxcsr changed %x -> %x", mx_in, mx_out);
 }
 
+/*
+ * uprobe on an emulated instruction: the kernel single-steps a copy of it
+ * (out of line, with TF set and a rewritten RIP-relative operand); the
+ * module must hand the step back to uprobes instead of raising SIGTRAP.
+ * "uprobe-off" prints the file offset to put the probe at.
+ */
+const uint32_t up_k[4] __attribute__((aligned(16), used)) = {3, 5, 7, 0x10001};
+__attribute__((noinline)) static uint64_t up_fn(uint32_t x)
+{
+	uint64_t r;
+	__asm__ volatile("movd %1, %%xmm7\n\t"
+			 "pshufd $0, %%xmm7, %%xmm7\n\t"
+			 ".globl up_insn\n"
+			 "up_insn: pmulld up_k(%%rip), %%xmm7\n\t"
+			 "pextrq $1, %%xmm7, %0\n\t"
+			 : "=r"(r) : "r"(x) : "xmm7");
+	return r;
+}
+extern char up_insn[];
+
+static void test_uprobe(int print_off, long n)
+{
+	if (print_off) {
+		FILE *f = fopen("/proc/self/maps", "r");
+		char line[512];
+		unsigned long a, b, off, ip = (unsigned long)up_insn;
+		while (fgets(line, sizeof(line), f))
+			if (sscanf(line, "%lx-%lx %*s %lx", &a, &b, &off) == 3 && ip >= a && ip < b)
+				printf("0x%lx\n", ip - a + off);
+		exit(0);
+	}
+	struct sigaction sa = {.sa_sigaction = trap_handler, .sa_flags = SA_SIGINFO};
+	sigaction(SIGTRAP, &sa, NULL);
+	traps = 0;
+	for (long i = 0; i < n; i++) {
+		uint32_t x = (uint32_t)i * 2654435761u;
+		uint64_t want = (uint64_t)(uint32_t)(x * 7) | (uint64_t)(uint32_t)(x * 0x10001) << 32;
+		uint64_t got = up_fn(x);
+		if (got != want) {
+			CHECK(0, "uprobe: pmulld wrong %lx != %lx", (unsigned long)got, (unsigned long)want);
+			break;
+		}
+	}
+	CHECK(traps == 0, "uprobe: %d stray SIGTRAP(s)", traps);
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -389,6 +435,10 @@ int main(int argc, char **argv)
 		int n = argc > 2 ? atoi(argv[2]) : 8;
 		long it = argc > 3 ? atol(argv[3]) : 20000;
 		test_chain(n, it);
+	} else if (argc > 1 && !strcmp(argv[1], "uprobe-off")) {
+		test_uprobe(1, 0);
+	} else if (argc > 1 && !strcmp(argv[1], "uprobe")) {
+		test_uprobe(0, argc > 2 ? atol(argv[2]) : 1000);
 	} else {
 		test_xmm_preserve();
 		test_slowpath();

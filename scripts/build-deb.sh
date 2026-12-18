@@ -20,6 +20,7 @@ DEB=$(ls "$TMP"/slopinator-dkms_*_all.deb)
 cp "$DEB" .
 echo "built: $(basename "$DEB")"
 if [ "$1" = "--install" ]; then
+	[ -e "/lib/modules/$(uname -r)/build" ] || $SUDO apt-get install -y "linux-headers-$(uname -r)"
 	$SUDO apt-get install -y --no-install-recommends "./$(basename "$DEB")"
 	$SUDO modprobe -r slopinator 2>/dev/null || true
 	$SUDO modprobe slopinator && echo "slopinator loaded"

@@ -35,9 +35,12 @@
 #include <linux/task_work.h>
 #include <linux/uaccess.h>
 #include <linux/cpuhotplug.h>
-#include <linux/wait_bit.h>
+#include <linux/mm.h>
+#include <linux/mmap_lock.h>
+#include <linux/uprobes.h>
 
 #include <asm/cpufeature.h>
+#include <asm/debugreg.h>
 #include <asm/cpuid/api.h>
 #include <asm/fpu/api.h>
 #include <asm/fpu/types.h>
@@ -298,7 +301,44 @@ struct slop_work {
 	unsigned long ip;
 };
 
-static atomic_t slop_pending = ATOMIC_INIT(0);
+/*
+ * Each queued work item holds a module reference, so rmmod fails with EBUSY
+ * (instead of hanging) while e.g. a stopped task still has one pending.
+ */
+
+/* Signal code for a failed access at addr: mapped (ACCERR) or not (MAPERR). */
+static int segv_code(unsigned long addr)
+{
+	struct mm_struct *mm = current->mm;
+	int code = SEGV_MAPERR;
+
+	if (mm && mmap_read_lock_killable(mm) == 0) {
+		if (vma_lookup(mm, addr))
+			code = SEGV_ACCERR;
+		mmap_read_unlock(mm);
+	}
+	return code;
+}
+
+/*
+ * After emulating an instruction with EFLAGS.TF set, report the single step
+ * as a real #DB would: to uprobes if it is stepping an out-of-line copy,
+ * otherwise as SIGTRAP/TRAP_TRACE (with DR_STEP for ptrace's DR6 view).
+ */
+static void slop_single_step(struct pt_regs *regs)
+{
+#ifdef CONFIG_UPROBES
+	struct uprobe_task *ut = current->utask;
+
+	if (current->mm && ut && ut->active_uprobe) {
+		ut->state = UTASK_SSTEP_ACK;
+		set_thread_flag(TIF_UPROBE);
+		return;
+	}
+#endif
+	current->thread.virtual_dr6 |= DR_STEP;
+	slop_signal(SIGTRAP, TRAP_TRACE, regs->ip);
+}
 
 static void slop_work_fn(struct callback_head *head)
 {
@@ -319,13 +359,13 @@ static void slop_work_fn(struct callback_head *head)
 	n = fetch_insn(&cb, sr.rip, code);
 	if (!n) {
 		STAT_ADD(ST_SEGV, 1);
-		slop_signal(SIGSEGV, SEGV_MAPERR, sr.rip);
+		slop_signal(SIGSEGV, segv_code(sr.rip), sr.rip);
 		goto out;
 	}
 	rc = slop_prepare(&in, &sr, code, n, &cb);
 	if (rc == SLOP_NEED_MORE) {
 		STAT_ADD(ST_SEGV, 1);
-		slop_signal(SIGSEGV, SEGV_MAPERR, sr.rip + n);
+		slop_signal(SIGSEGV, segv_code(sr.rip + n), sr.rip + n);
 		goto out;
 	}
 	if (rc == SLOP_UNHANDLED) {
@@ -336,7 +376,7 @@ static void slop_work_fn(struct callback_head *head)
 	}
 	if (rc == SLOP_FAULT) {
 		STAT_ADD(ST_SEGV, 1);
-		slop_signal(SIGSEGV, SEGV_MAPERR, in.fault_addr);
+		slop_signal(SIGSEGV, segv_code(in.fault_addr), in.fault_addr);
 		goto out;
 	}
 	if (slop_needs_fpu(&in)) {
@@ -356,17 +396,16 @@ static void slop_work_fn(struct callback_head *head)
 	rc = slop_commit(&in, &sr, &cb);
 	if (rc == SLOP_FAULT) {
 		STAT_ADD(ST_SEGV, 1);
-		slop_signal(SIGSEGV, SEGV_MAPERR, in.fault_addr);
+		slop_signal(SIGSEGV, segv_code(in.fault_addr), in.fault_addr);
 		goto out;
 	}
 	slop_to_regs(&sr, regs);
 	STAT_ADD(ST_INSNS, 1);
 	if (regs->flags & X86_EFLAGS_TF)
-		slop_signal(SIGTRAP, TRAP_TRACE, regs->ip);
+		slop_single_step(regs);
 out:
 	kfree(w);
-	if (atomic_dec_and_test(&slop_pending))
-		wake_up_var(&slop_pending);
+	module_put(THIS_MODULE);
 }
 
 static bool slop_defer(struct pt_regs *regs)
@@ -375,11 +414,14 @@ static bool slop_defer(struct pt_regs *regs)
 
 	if (!w)
 		return false;
+	if (!try_module_get(THIS_MODULE)) {
+		kfree(w);
+		return false;
+	}
 	w->ip = regs->ip;
 	init_task_work(&w->head, slop_work_fn);
-	atomic_inc(&slop_pending);
 	if (task_work_add(current, &w->head, TWA_RESUME)) {
-		atomic_dec(&slop_pending);
+		module_put(THIS_MODULE);
 		kfree(w);
 		return false;
 	}
@@ -399,8 +441,9 @@ static bool slop_fast(struct pt_regs *regs)
 	int done = 0, rc = SLOP_UNHANDLED, limit;
 	size_t n = 0;
 
-	limit = READ_ONCE(max_batch);
-	if (limit < 1 || (regs->flags & X86_EFLAGS_TF))
+	/* bounded: this runs with IRQs off */
+	limit = clamp(READ_ONCE(max_batch), 1, 64);
+	if (regs->flags & X86_EFLAGS_TF)
 		limit = 1;
 
 	regs_to_slop(regs, &sr);
@@ -435,7 +478,7 @@ static bool slop_fast(struct pt_regs *regs)
 		STAT_ADD(ST_TRAPS, 1);
 		STAT_ADD(ST_INSNS, done);
 		if (regs->flags & X86_EFLAGS_TF)
-			slop_signal(SIGTRAP, TRAP_TRACE, regs->ip);
+			slop_single_step(regs);
 		/* a failing later instruction simply traps again */
 		return true;
 	}
@@ -473,6 +516,8 @@ static int slop_die_notify(struct notifier_block *nb, unsigned long val, void *d
 
 static struct notifier_block slop_nb = {
 	.notifier_call = slop_die_notify,
+	/* first in the die chain: #UD traps are our hot path */
+	.priority = INT_MAX,
 };
 
 /* ------------------------------------- experimental CPUID override --- */
@@ -575,8 +620,7 @@ static void __exit slop_exit(void)
 {
 	fake_cpuid_exit();
 	unregister_die_notifier(&slop_nb);	/* includes synchronize_rcu() */
-	/* deferred work items run module code: wait for them */
-	wait_var_event(&slop_pending, !atomic_read(&slop_pending));
+	/* no deferred work can be pending: each one holds a module reference */
 	pr_info("unloaded\n");
 }
 

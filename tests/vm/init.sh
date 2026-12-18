@@ -7,7 +7,7 @@ mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>
 mount -t tmpfs tmp /tmp
 cd /t
 R() { echo "RESULT $1: $2"; }
-TESTS=$(echo "${TESTS:-nomod,load,edge,chain,fuzz64,fuzz32,cmp64,cmp32,zstd,stats,unload}" | tr , " ")
+TESTS=$(echo "${TESTS:-nomod,load,edge,uprobe,chain,fuzz64,fuzz32,cmp64,cmp32,zstd,stats,unload}" | tr , " ")
 N=${FUZZN:-400000}
 
 t_nomod() {
@@ -64,6 +64,17 @@ t_zstd() {
 	echo "zstd -3 time: v1 $(( (s1-s0)/1000000 )) ms, v2 (emulated) $(( (s2-s1)/1000000 )) ms"
 }
 t_dump() { FUZZ_DUMP=${DUMPIT:-2} ./fuzz32 $((${DUMPIT:-2}+1)) 778 play rec32.bin | sed -n '/DUMP/,/fsw/p'; }
+# uprobe on an emulated instruction: no stray SIGTRAP, every hit counted
+t_uprobe() {
+	T=/sys/kernel/tracing; mountpoint -q $T || mount -t tracefs nodev $T
+	off=$(./stress uprobe-off)
+	echo "p:slop/up /t/stress:$off" > $T/uprobe_events && echo 1 > $T/events/slop/up/enable || { R uprobe FAIL; return; }
+	./stress uprobe 1000; rc=$?
+	hits=$(awk '/up/ {print $NF}' $T/uprobe_profile)
+	echo 0 > $T/events/slop/up/enable; echo > $T/uprobe_events
+	echo "uprobe hits: $hits"
+	[ $rc = 0 ] && [ "$hits" = 1000 ] && R uprobe PASS || R uprobe FAIL
+}
 t_stats() { cat /sys/module/slopinator/parameters/stats; }
 t_unload() {
 	rmmod slopinator && R rmmod PASS || R rmmod FAIL

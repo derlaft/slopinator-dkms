@@ -33,7 +33,11 @@ The script:
 The module is loaded automatically at boot (`/usr/lib/modules-load.d`).
 
 Build requirements (pulled in by the package): `dkms`, `rustc`, `rust-src`,
-`gcc`, `make`, and `linux-headers-$(uname -r)`. The kernel's compiler
+`gcc`, `make`, and `linux-headers-$(uname -r)`. Keep the headers
+meta-package for your kernel flavour installed, so DKMS can rebuild the module
+for every new kernel. With rustup, either `rustup component add rust-src` or
+build with `make RUSTC=/usr/bin/rustc`: the Rust `core` sources must match the
+compiler version. The kernel's compiler
 (`gcc-15` for siduction 7.3.9) is used automatically when installed.
 
 Manual build without packaging:
@@ -81,22 +85,21 @@ It helps programs that just use the instructions: distro or self-built
 `-march=x86-64-v2` binaries, games and engines that crash with "Illegal
 instruction".
 
-`fake_cpuid=1` makes CPUID report SSSE3/SSE4.1/SSE4.2 on AMD family
-0Fh–14h CPUs (Athlon II is family 10h). It uses the CPUID override in
-MSR C001_1004. The original value is restored on unload.
+`fake_cpuid=1` (off by default, **experimental, not recommended for now**)
+makes CPUID report SSSE3/SSE4.1/SSE4.2 on AMD family 10h–14h CPUs (Athlon II
+is family 10h). It uses the CPUID override in MSR C001_1004, so it also covers
+Wine/Proton and other software that executes CPUID directly. The original
+value is restored on unload. Caveats:
 
-Caveats:
 - It is **untested on real hardware**: the test VMs can't emulate that MSR.
-- It is system-wide, so it also affects KVM guests.
-- glibc then selects its SSE4.2/SSSE3 string and memory routines. Each of
-  their unsupported instructions then traps, which can make ordinary programs
-  much slower. Keep glibc on its baseline routines with:
-
-  ```bash
-  GLIBC_TUNABLES=glibc.cpu.hwcaps=-SSSE3,-SSE4_1,-SSE4_2
-  ```
-
-  Set this globally, or per program (game launch options), and test both ways.
+- It is system-wide (KVM guests are not affected: KVM intercepts CPUID).
+- glibc then selects SSSE3/SSE4 variants of everyday functions. Even plain
+  `memcpy` switches to an SSSE3 PALIGNR variant on K10, so every program
+  traps constantly. With it, setting
+  `GLIBC_TUNABLES=glibc.cpu.hwcaps=-SSSE3,-SSE4_1,-SSE4_2` is mandatory.
+- It is not re-applied on the boot CPU after suspend/resume, and unloading
+  the module while it is active makes programs that cached the CPUID bits
+  crash with SIGILL.
 - `/proc/cpuinfo` keeps showing the real flags. The kernel itself never uses
   the emulated instructions.
 
