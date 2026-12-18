@@ -121,6 +121,27 @@ The tests only ran under QEMU TCG, where timings are meaningless (the same
 zstd benchmark varied by 2x between runs). There are no real Athlon II numbers
 yet: check `stats` to see how many traps a game takes.
 
+`mitigations=off` is not required. On family 10h it only drops the Spectre v2
+retpolines, an estimated 10–15% of the trap cost. The VM tests pass with and
+without it.
+
+## First run on real hardware
+
+```bash
+grep -m1 'cpu family' /proc/cpuinfo        # 16 = K10
+./scripts/build-deb.sh --install
+dmesg | grep slopinator                    # "loaded (SSSE3/SSE4.1/SSE4.2/MOVBE emulation, batch 32)"
+printf 'int main(){volatile unsigned x=5;return __builtin_ia32_crc32si(0,x)==0;}' |
+	gcc -O1 -msse4.2 -x c - -o /tmp/t && /tmp/t; echo rc=$?   # rc=0, no "Illegal instruction"
+cat /sys/module/slopinator/parameters/stats
+```
+
+If something fails, send:
+- `dmesg | tail -100`
+- `/var/lib/dkms/slopinator/0.1.0/build/make.log`
+- the stats output
+- for a game, its Proton log (`PROTON_LOG=1`)
+
 ## Limitations
 
 - **No AVX/AVX2/FMA/BMI.** x86-64-v3 is out of scope: there are no YMM
