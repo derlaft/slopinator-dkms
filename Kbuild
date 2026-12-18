@@ -22,7 +22,7 @@ RUST_LIB_SRC ?= $(firstword $(wildcard \
 SLOP_RUSTFLAGS := --target x86_64-unknown-none \
 	-Copt-level=2 -Ccodegen-units=1 -Cdebuginfo=0 \
 	-Cpanic=immediate-abort -Zunstable-options \
-	-Ccode-model=kernel -Crelocation-model=static -Cno-redzone=y \
+	-Ccode-model=kernel -Crelocation-model=static -Cno-redzone=y -Zplt=yes \
 	-Cforce-unwind-tables=n -Cembed-bitcode=n -Cjump-tables=n \
 	--cap-lints=warn
 ifdef CONFIG_MITIGATION_RETPOLINE
@@ -52,7 +52,10 @@ quiet_cmd_rustcore = RUSTC   $@
 		--extern core=$(RB)/libcore.rlib -o $(RB)/libcompiler_builtins.rlib && \
 	RUSTC_BOOTSTRAP=1 $(RUSTC) $(SLOP_RUSTFLAGS) $(SLOP_RUSTCFG) --edition 2021 \
 		--crate-type lib --crate-name slopemu $(src)/rust/src/lib.rs \
-		-L $(RB) --extern core=$(RB)/libcore.rlib --emit=obj -o $@
+		-L $(RB) --extern core=$(RB)/libcore.rlib --emit=obj -o $@ && \
+	if $(OBJDUMP) -r $@ | grep -q -E 'GOTPCREL|GOTOFF|TLSGD'; then \
+		echo "slopinator: $@ has relocations the module loader can't handle" >&2; \
+		rm -f $@; exit 1; fi
 
 targets += slopemu.o
 $(obj)/slopemu.o: $(SLOP_RS) $(src)/rust/kbuild/compiler_builtins.rs FORCE

@@ -577,6 +577,13 @@ int main(int argc, char **argv)
 					HB(hw.fx + 32 + 16 * i, 10);
 				HB(mem, MEM_SIZE);
 			}
+			if (getenv("FUZZ_DUMP") && atol(getenv("FUZZ_DUMP")) == it) {
+				printf("DUMP it=%ld sig=%d hash=%016llx insn:", it, sig, (unsigned long long)h);
+				for (int i = 0; i < g.len; i++) printf(" %02x", g.b[i]);
+				printf("\n");
+				dump("init", &init);
+				dump("hw  ", &hw);
+			}
 			if (mode == 1) {
 				fwrite(&h, 8, 1, rf);
 			} else {
@@ -592,6 +599,7 @@ int main(int argc, char **argv)
 					replay_sigill++;
 				if (e != h) {
 					replay_bad++;
+					st[g.ti].mism++;
 					if (replay_bad <= 20) {
 						printf("REPLAY MISMATCH it=%ld [%s] sig=%d expected=%s insn:", it, T[g.ti].name, sig,
 						       e < 16 ? "signal" : "state");
@@ -701,6 +709,9 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (mode == 2) {
+		for (int i = 0; i < NT; i++)
+			if (st[i].mism)
+				printf("  %-16s %u mismatches\n", T[i].name, st[i].mism);
 		printf("replayed %ld instructions (%ld raised SIGILL): %ld mismatches\n", replay_n, replay_sigill, replay_bad);
 		return replay_bad != 0;
 	}
