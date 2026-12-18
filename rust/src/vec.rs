@@ -63,6 +63,13 @@ impl V {
         self.0[i..i + 8].copy_from_slice(&v.to_le_bytes());
     }
     #[inline(always)]
+    pub fn from_q(lo: u64, hi: u64) -> V {
+        let mut v = V::ZERO;
+        v.set_q(0, lo);
+        v.set_q(1, hi);
+        v
+    }
+    #[inline(always)]
     pub fn from_u64(lo: u64) -> V {
         let mut v = V::ZERO;
         v.set_q(0, lo);

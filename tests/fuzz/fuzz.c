@@ -439,6 +439,31 @@ static void dump(const char *tag, struct state *s)
 	printf("   fsw=%04x ftw=%02x\n", *(uint16_t *)(s->fx + 2), s->fx[4]);
 }
 
+/*
+ * Execute like the kernel's live-register path does: on an image holding
+ * only what slop_fpu_usage() declares (the rest is garbage), copying back
+ * only that.  A register missing from the mask shows up as a mismatch.
+ */
+static int exec_sparse(struct slop_insn *in, struct slop_regs *r, uint8_t *fx)
+{
+	uint32_t m = slop_fpu_usage(in);
+	if (m == 0 || (m & SLOP_FPU_IMAGE))
+		return slop_execute(in, r, m ? fx : NULL);
+	static uint8_t img[512] __attribute__((aligned(16)));
+	for (int i = 0; i < 512; i++)
+		img[i] = (uint8_t)(rnd() ^ 0x5a);
+	memcpy(img + 24, fx + 24, 4);
+	for (int i = 0; i < 16; i++)
+		if (m & (1u << i))
+			memcpy(img + 160 + 16 * i, fx + 160 + 16 * i, 16);
+	int rc = slop_execute(in, r, img);
+	memcpy(fx + 24, img + 24, 4);
+	for (int i = 0; i < 16; i++)
+		if (m & (1u << i))
+			memcpy(fx + 160 + 16 * i, img + 160 + 16 * i, 16);
+	return rc;
+}
+
 int main(int argc, char **argv)
 {
 	long iters = argc > 1 ? atol(argv[1]) : 1000000;
@@ -535,7 +560,7 @@ int main(int argc, char **argv)
 		r.mode64 = MODE64;
 		rc = slop_prepare(&in, &r, slot, 16, 0);
 		if (rc == SLOP_OK)
-			rc = slop_execute(&in, &r, em.fx);
+			rc = exec_sparse(&in, &r, em.fx);
 		if (rc == SLOP_OK)
 			rc = slop_commit(&in, &r, 0);
 		memcpy(em.gpr, r.gpr, sizeof(r.gpr));

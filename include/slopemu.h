@@ -49,6 +49,12 @@ enum {
 int slop_prepare(struct slop_insn *insn, const struct slop_regs *regs,
 		 const u8 *code, size_t code_len, void *cb);
 int slop_needs_fpu(const struct slop_insn *insn);
+/* 0: no FPU state; SLOP_FPU_IMAGE: needs a full FXSAVE image; else bit n =
+ * XMMn used (plus MXCSR): an image with just those is enough. */
+#define SLOP_FPU_IMAGE (1u << 31)
+u32 slop_fpu_usage(const struct slop_insn *insn);
+/* Bytes slop_commit() will store to memory (0 if none). */
+u32 slop_store_len(const struct slop_insn *insn);
 int slop_execute(struct slop_insn *insn, struct slop_regs *regs, u8 *fxsave);
 int slop_commit(struct slop_insn *insn, struct slop_regs *regs, void *cb);
 

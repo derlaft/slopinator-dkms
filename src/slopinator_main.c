@@ -78,10 +78,13 @@ enum {
 	ST_PASS,	/* #UD traps passed on (SIGILL) */
 	ST_FPE,		/* SIGFPE delivered */
 	ST_SEGV,	/* SIGSEGV delivered */
+	ST_LIVE,	/* SSE instructions emulated on the live registers */
+	ST_IMAGE,	/* traps that needed a full FPU save/restore */
 	ST_NR
 };
 static const char *const st_names[ST_NR] = {
-	"traps", "insns", "slowpath", "passed", "sigfpe", "sigsegv"
+	"traps", "insns", "slowpath", "passed", "sigfpe", "sigsegv",
+	"fpu_live", "fpu_image"
 };
 static DEFINE_PER_CPU(u64, slop_stats[ST_NR]);
 #define STAT_ADD(i, n) this_cpu_add(slop_stats[i], (n))
@@ -241,6 +244,65 @@ static u8 *slop_fx_area(void)
 	return (u8 *)&st->fxsave;
 }
 
+/*
+ * Live-register path.  On a user #UD the task's FPU registers are live in
+ * the CPU (TIF_NEED_FPU_LOAD clear) and the die notifier runs with IRQs off,
+ * so nothing else can use the FPU until we return.  Instead of
+ * kernel_fpu_begin() (FXSAVE of the whole state now, FXRSTOR on the way back
+ * to user space) copy just the XMM registers the instruction uses and MXCSR
+ * into a scratch image, emulate, and write them back.
+ */
+struct slop_live {
+	u8 img[512] __aligned(16);
+};
+static DEFINE_PER_CPU(struct slop_live, slop_live);
+
+#define XMM_CASES(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) \
+	X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)
+
+static void xmm_read(unsigned int n, u8 *p)
+{
+	switch (n) {
+#define X(i) case i: asm volatile("movdqu %%xmm" #i ", %0" : "=m"(*(u8 (*)[16])p)); break;
+	XMM_CASES(X)
+#undef X
+	}
+}
+
+static void xmm_write(unsigned int n, const u8 *p)
+{
+	switch (n) {
+#define X(i) case i: asm volatile("movdqu %0, %%xmm" #i :: "m"(*(const u8 (*)[16])p)); break;
+	XMM_CASES(X)
+#undef X
+	}
+}
+
+static int slop_execute_live(struct slop_insn *in, struct slop_regs *sr, u32 mask)
+{
+	u8 *img = this_cpu_ptr(&slop_live)->img;
+	u32 mx, mx2;
+	unsigned long m;
+	unsigned int i;
+	int rc;
+
+	asm volatile("stmxcsr %0" : "=m"(mx));
+	memcpy(img + 24, &mx, 4);
+	m = mask;
+	for_each_set_bit(i, &m, 16)
+		xmm_read(i, img + 160 + 16 * i);
+	rc = slop_execute(in, sr, img);
+	if (rc != SLOP_OK && rc != SLOP_FPE)
+		return rc;
+	/* on FPE only MXCSR flags changed; registers are untouched */
+	for_each_set_bit(i, &m, 16)
+		xmm_write(i, img + 160 + 16 * i);
+	memcpy(&mx2, img + 24, 4);
+	if (mx2 != mx)
+		asm volatile("ldmxcsr %0" :: "m"(mx2));
+	return rc;
+}
+
 static void slop_signal(int sig, int code, unsigned long addr)
 {
 	struct kernel_siginfo info;
@@ -293,6 +355,22 @@ static size_t fetch_insn(struct slop_cb *cb, u64 ip, u8 *buf)
 	if (n < 15 && !slop_read_mem(cb, ip, buf, n))
 		return n;
 	return 0;
+}
+
+/*
+ * Fast path: fetch a window of up to 32 code bytes (within the page, or the
+ * usual 15) so the instructions following the trapping one -- usually not
+ * emulatable, which ends the batch -- are decoded without another user copy.
+ */
+#define WIN_SIZE 32
+
+static size_t fetch_window(struct slop_cb *cb, u64 ip, u8 *buf)
+{
+	size_t n = PAGE_SIZE - (ip & (PAGE_SIZE - 1));
+
+	if (n >= WIN_SIZE)
+		return slop_read_mem(cb, ip, buf, WIN_SIZE) ? 0 : WIN_SIZE;
+	return fetch_insn(cb, ip, buf);
 }
 
 static void log_ud(struct pt_regs *regs, const u8 *code, size_t n)
@@ -453,10 +531,12 @@ static bool slop_fast(struct pt_regs *regs)
 	struct slop_cb cb = { .sleepable = false };
 	struct slop_regs sr;
 	struct slop_insn in;
-	u8 code[16];
+	u8 win[WIN_SIZE];
+	u64 wip = 0;
+	size_t wlen = 0, off = 0;
 	u8 *fx = NULL;
 	int done = 0, rc = SLOP_UNHANDLED, limit;
-	size_t n = 0;
+	u32 usage;
 
 	/* bounded: this runs with IRQs off */
 	limit = clamp(READ_ONCE(max_batch), 1, 64);
@@ -465,26 +545,47 @@ static bool slop_fast(struct pt_regs *regs)
 
 	regs_to_slop(regs, &sr);
 	while (done < limit) {
-		n = fetch_insn(&cb, sr.rip, code);
-		if (!n) {
-			rc = SLOP_FAULT;
-			break;
+		off = sr.rip - wip;
+		if (!wlen || sr.rip < wip || off >= wlen) {
+refetch:
+			wip = sr.rip;
+			off = 0;
+			wlen = fetch_window(&cb, wip, win);
+			if (!wlen) {
+				rc = SLOP_FAULT;
+				break;
+			}
 		}
-		rc = slop_prepare(&in, &sr, code, n, &cb);
-		if (rc == SLOP_NEED_MORE)
+		rc = slop_prepare(&in, &sr, win + off, wlen - off, &cb);
+		if (rc == SLOP_NEED_MORE) {
+			if (off)	/* ran off the end of the window */
+				goto refetch;
 			rc = SLOP_FAULT;
+		}
 		if (rc != SLOP_OK)
 			break;
-		if (slop_needs_fpu(&in) && !fx) {
-			kernel_fpu_begin_mask(0);
-			fx = slop_fx_area();
+		usage = slop_fpu_usage(&in);
+		if (usage && !fx && !(usage & SLOP_FPU_IMAGE) &&
+		    !test_thread_flag(TIF_NEED_FPU_LOAD)) {
+			rc = slop_execute_live(&in, &sr, usage);
+			STAT_ADD(ST_LIVE, 1);
+		} else {
+			/* once the registers are saved, keep using the image */
+			if (usage && !fx) {
+				kernel_fpu_begin_mask(0);
+				fx = slop_fx_area();
+				STAT_ADD(ST_IMAGE, 1);
+			}
+			rc = slop_execute(&in, &sr, fx);
 		}
-		rc = slop_execute(&in, &sr, fx);
 		if (rc != SLOP_OK)
 			break;
 		rc = slop_commit(&in, &sr, &cb);
 		if (rc != SLOP_OK)
 			break;
+		/* the store may have modified the following code */
+		if (slop_store_len(&in))
+			wlen = 0;
 		done++;
 	}
 	if (fx)
@@ -515,7 +616,7 @@ static bool slop_fast(struct pt_regs *regs)
 		return true;
 	default:
 		STAT_ADD(ST_PASS, 1);
-		log_ud(regs, code, n);
+		log_ud(regs, win + off, wlen - off);
 		return false;
 	}
 }

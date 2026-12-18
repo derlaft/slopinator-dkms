@@ -9,6 +9,7 @@ path = "src/lib.rs"
 crate-type = ["staticlib"]
 
 [profile.release]
+codegen-units = 1
 panic = "abort"
 opt-level = 2
 debug = false

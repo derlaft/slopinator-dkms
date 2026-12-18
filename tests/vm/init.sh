@@ -75,7 +75,7 @@ t_uprobe() {
 	echo "uprobe hits: $hits"
 	[ $rc = 0 ] && [ "$hits" = 1000 ] && R uprobe PASS || R uprobe FAIL
 }
-t_stats() { cat /sys/module/slopinator/parameters/stats; }
+t_stats() { cat /sys/module/slopinator/parameters/stats | tr "\n" " "; echo; }
 t_unload() {
 	rmmod slopinator && R rmmod PASS || R rmmod FAIL
 	if dmesg | grep -E "BUG:|WARNING:|Oops|Call Trace|general protection fault|Kernel panic|slopinator.*(fail|error)"; then

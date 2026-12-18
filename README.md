@@ -74,7 +74,9 @@ POPCNT/MOVBE are only emulated if the CPU lacks them; K10 has POPCNT.
 - `log_unhandled` (default 0): log (rate limited) #UD traps that were not
   emulated, i.e. instructions this module doesn't know (AVX etc.).
 - `stats` (read-only): `traps`, `insns` (emulated), `slowpath`, `passed`
-  (#UD left as SIGILL), `sigfpe`, `sigsegv`.
+  (#UD left as SIGILL), `sigfpe`, `sigsegv`, `fpu_live` (SSE instructions
+  emulated directly on the live registers) and `fpu_image` (traps that needed
+  a full FPU state save/restore: MMX forms, DPPS/DPPD).
 - `fake_cpuid` (default 0, **experimental**, load-time only): see below.
 
 ## CPUID: programs that check before using SSE4

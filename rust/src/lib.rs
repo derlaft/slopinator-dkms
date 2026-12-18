@@ -147,6 +147,40 @@ pub unsafe extern "C" fn slop_needs_fpu(insn: *const Insn) -> i32 {
 /// `fx` must point to a 16-byte aligned 512-byte FXSAVE image that is safe to
 /// modify; the caller must own the FPU (DPPS/DPPD use real SSE registers).
 /// `fx` may be NULL when [`slop_needs_fpu`] returned 0.
+/// FPU state an instruction touches, so the caller can work on the live
+/// registers instead of a full FXSAVE image:
+///   0                 no FPU state (integer instruction)
+///   SLOP_FPU_IMAGE    needs a complete FXSAVE image (MMX forms: x87 tag/TOP
+///                     state; DPPS/DPPD: run on the real SSE unit)
+///   otherwise         bit n = XMMn is read and/or written; MXCSR may be read
+///                     and written.  No other state is accessed, so an image
+///                     holding just these registers (and MXCSR) suffices.
+pub const SLOP_FPU_IMAGE: u32 = 1 << 31;
+
+#[no_mangle]
+pub unsafe extern "C" fn slop_fpu_usage(insn: *const Insn) -> u32 {
+    let insn = &*insn;
+    if !insn.op.needs_fpu() {
+        return 0;
+    }
+    if insn.mmx != 0 || matches!(insn.op, Op::Dpps | Op::Dppd) {
+        return SLOP_FPU_IMAGE;
+    }
+    // xmm0: implicit mask (BLENDV*) / result (PCMPxSTRM); rm may name a GPR,
+    // which only costs a harmless extra copy.
+    let mut m = 1u32 | (1 << (insn.reg & 15));
+    if insn.is_mem == 0 {
+        m |= 1 << (insn.rm & 15);
+    }
+    m
+}
+
+/// Bytes the instruction stores to memory in slop_commit (0 if none).
+#[no_mangle]
+pub unsafe extern "C" fn slop_store_len(insn: *const Insn) -> u32 {
+    (*insn).store_len as u32
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn slop_execute(insn: *mut Insn, regs: *mut Regs, fx: *mut u8) -> i32 {
     let insn = &mut *insn;

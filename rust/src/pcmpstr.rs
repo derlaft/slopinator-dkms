@@ -24,13 +24,70 @@ fn elem(v: &V, i: usize, words: bool, signed: bool) -> i32 {
     }
 }
 
-fn implicit_len(v: &V, n: usize, words: bool) -> usize {
-    for i in 0..n {
-        if elem(v, i, words, false) == 0 {
-            return i;
+/// Bit i set iff element i of the vector `x` is zero (SWAR, exact).
+#[inline]
+fn zero_lanes(x: &V, words: bool) -> u16 {
+    let (lo, hi) = (x.q(0), x.q(1));
+    if words {
+        #[inline]
+        fn z(v: u64) -> u64 {
+            const L: u64 = 0x7fff_7fff_7fff_7fff;
+            // bit 15 of each word set iff the word is zero
+            !(((v & L).wrapping_add(L)) | v | L)
         }
+        // gather bits 15, 31, 47, 63 into 4 bits
+        #[inline]
+        fn g(m: u64) -> u16 {
+            (((m >> 15) & 0x0001_0001_0001_0001).wrapping_mul(0x0001_0002_0004_0008) >> 48) as u16 & 0xf
+        }
+        g(z(lo)) | (g(z(hi)) << 4)
+    } else {
+        #[inline]
+        fn z(v: u64) -> u64 {
+            const L: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+            !(((v & L).wrapping_add(L)) | v | L)
+        }
+        #[inline]
+        fn g(m: u64) -> u16 {
+            (((m >> 7) & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u16
+        }
+        g(z(lo)) | (g(z(hi)) << 8)
     }
-    n
+}
+
+/// Bit j set iff element j of `b` equals `e` (equality ignores signedness).
+#[inline]
+fn eq_mask(b: &V, e: u64, words: bool) -> u16 {
+    let bc = if words { (e & 0xffff).wrapping_mul(0x0001_0001_0001_0001) } else { (e & 0xff).wrapping_mul(0x0101_0101_0101_0101) };
+    let x = V::from_q(b.q(0) ^ bc, b.q(1) ^ bc);
+    zero_lanes(&x, words)
+}
+
+#[inline]
+fn raw(v: &V, i: usize, words: bool) -> u64 {
+    if words {
+        v.w(i) as u64
+    } else {
+        v.b(i) as u64
+    }
+}
+
+#[inline]
+fn low_bits(k: usize) -> u16 {
+    if k >= 16 {
+        0xffff
+    } else {
+        ((1u32 << k) - 1) as u16
+    }
+}
+
+fn implicit_len(v: &V, n: usize, words: bool) -> usize {
+    let z = zero_lanes(v, words);
+    if z == 0 {
+        n
+    } else {
+        z.trailing_zeros() as usize
+    }
 }
 
 /// Explicit length: absolute value of the (sign-extended) register, saturated.
@@ -55,80 +112,67 @@ pub fn pcmpstr(a: &V, b: &V, imm: u8, lens: Option<(u64, u64)>, rexw: bool) -> S
         Some((ra, rd)) => (explicit_len(ra, rexw, n), explicit_len(rd, rexw, n)),
     };
     let agg = (imm >> 2) & 3;
-    let mut int1: u16 = 0;
-    match agg {
+    let full: u16 = low_bits(n);
+    let valid_a = low_bits(la);
+    let valid_b = low_bits(lb);
+    let int1: u16 = match agg {
         0 => {
-            // equal any
-            for j in 0..lb {
-                let bj = elem(b, j, words, signed);
-                for i in 0..la {
-                    if elem(a, i, words, signed) == bj {
-                        int1 |= 1 << j;
-                        break;
-                    }
+            // equal any: b[j] equals some a[i], i < la
+            let mut m = 0;
+            for i in 0..la {
+                m |= eq_mask(b, raw(a, i, words), words);
+                if m & valid_b == valid_b {
+                    break;
                 }
             }
+            m & valid_b
         }
         1 => {
             // ranges: a[i] <= b[j] <= a[i+1] for even i
+            let mut ea = [0i32; 16];
+            let mut eb = [0i32; 16];
+            for i in 0..n {
+                ea[i & 15] = elem(a, i, words, signed);
+                eb[i & 15] = elem(b, i, words, signed);
+            }
+            let mut m = 0;
             for j in 0..lb {
-                let bj = elem(b, j, words, signed);
+                let bj = eb[j & 15];
                 let mut i = 0;
                 while i + 1 < la {
-                    let lo = elem(a, i, words, signed);
-                    let hi = elem(a, i + 1, words, signed);
-                    if lo <= bj && bj <= hi {
-                        int1 |= 1 << j;
+                    if ea[i & 15] <= bj && bj <= ea[(i + 1) & 15] {
+                        m |= 1 << j;
                         break;
                     }
                     i += 2;
                 }
             }
+            m
         }
         2 => {
-            // equal each
-            for j in 0..n {
-                let va = j < la;
-                let vb = j < lb;
-                let r = match (va, vb) {
-                    (false, false) => true,
-                    (true, true) => elem(a, j, words, signed) == elem(b, j, words, signed),
-                    _ => false,
-                };
-                if r {
-                    int1 |= 1 << j;
-                }
-            }
+            // equal each: both valid and equal, or both invalid
+            let x = V::from_q(a.q(0) ^ b.q(0), a.q(1) ^ b.q(1));
+            let eq = zero_lanes(&x, words);
+            ((eq & valid_a & valid_b) | (!valid_a & !valid_b)) & full
         }
         _ => {
-            // equal ordered (substring search for a in b)
-            for j in 0..n {
-                let mut r = true;
-                let mut k = 0;
-                while k < n - j {
-                    let va = k < la;
-                    let vb = j + k < lb;
-                    let eq = if !va {
-                        true
-                    } else if !vb {
-                        false
-                    } else {
-                        elem(a, k, words, signed) == elem(b, j + k, words, signed)
-                    };
-                    if !eq {
-                        r = false;
-                        break;
-                    }
-                    k += 1;
-                }
-                if r {
-                    int1 |= 1 << j;
+            // equal ordered: r[j] = AND over k < la, j + k < n of
+            // (j + k < lb && a[k] == b[j + k])
+            let mut r = full;
+            for k in 0..la {
+                let e = eq_mask(b, raw(a, k, words), words) & valid_b;
+                // bit j <- bit j + k; positions with j + k >= n count as match
+                let tail = full & !low_bits(n - k);
+                r &= (e >> k) | tail;
+                // Bit j is tested for k < n - j only.  Once every bit
+                // j < n - k - 1 is clear, all remaining set bits are final.
+                if r & low_bits(n - k - 1) == 0 {
+                    break;
                 }
             }
+            r
         }
-    }
-    let full: u16 = if n == 16 { 0xffff } else { 0xff };
-    let valid_b: u16 = if lb >= 16 { 0xffff } else { ((1u32 << lb) - 1) as u16 };
+    };
     let int2 = match (imm >> 4) & 3 {
         1 => !int1 & full,
         3 => (int1 ^ valid_b) & full,

@@ -312,6 +312,43 @@ static void test_trapflag(void)
 
 static __thread uint8_t tls_buf[32] __attribute__((aligned(16)));
 
+/*
+ * Self-modifying code inside one batch: an (emulated, on K10) MOVBE store
+ * rewrites the SSE4 instruction right after it.  The CPU would execute the
+ * new bytes, so must we (the module caches a window of code bytes).
+ */
+static void test_smc(void)
+{
+	static const uint8_t code[] = {
+		0x0f, 0x38, 0xf1, 0x05, 0x01, 0x00, 0x00, 0x00, /* movbe %eax, 1(%rip) */
+		0x66, 0x0f, 0x38, 0x39, 0xc1,			/* pminsd %xmm1, %xmm0 */
+		0xc3,						/* ret */
+	};
+	uint8_t *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+			  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(p != MAP_FAILED, "smc: mmap");
+	if (p == MAP_FAILED)
+		return;
+	for (int round = 0; round < 3; round++) {
+		memcpy(p, code, sizeof(code));
+		__builtin___clear_cache((char *)p, (char *)p + sizeof(code));
+		uint32_t r;
+		/* stores 0f 38 3d c1 over "0f 38 39 c1": pminsd -> pmaxsd */
+		__asm__ volatile("movd %2, %%xmm0\n\t"
+				 "movd %3, %%xmm1\n\t"
+				 "sub $128, %%rsp\n\t"
+				 "call *%1\n\t"
+				 "add $128, %%rsp\n\t"
+				 "movd %%xmm0, %0\n\t"
+				 : "=r"(r)
+				 : "r"(p), "r"(5), "r"(9), "a"(0x0f383dc1)
+				 : "xmm0", "xmm1", "memory", "cc");
+		CHECK(r == 9, "smc: executed stale code (got %u, want max 9)", r);
+		CHECK(p[11] == 0x3d, "smc: store missing");
+	}
+	munmap(p, 4096);
+}
+
 static void test_segments(void)
 {
 	/* FS: glibc TLS */
@@ -446,6 +483,7 @@ int main(int argc, char **argv)
 		test_fpe();
 		test_trapflag();
 		test_segments();
+		test_smc();
 	}
 	printf("%s: %d failure(s)\n", argc > 1 ? argv[1] : "edge", failures);
 	return failures != 0;
