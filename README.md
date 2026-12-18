@@ -76,7 +76,7 @@ POPCNT/MOVBE are only emulated if the CPU lacks them; K10 has POPCNT.
 - `stats` (read-only): `traps`, `insns` (emulated), `slowpath`, `passed`
   (#UD left as SIGILL), `sigfpe`, `sigsegv`, `fpu_live` (SSE instructions
   emulated directly on the live registers) and `fpu_image` (traps that needed
-  a full FPU state save/restore: MMX forms, DPPS/DPPD).
+  a full FPU state save/restore: MMX forms of SSSE3 only).
 - `profile` (default 0) and `hot`: with `profile=1`, every 64th trap is
   sampled; `cat hot` lists the most frequent trapping sites (program, address,
   instruction bytes). Write anything to `hot` to clear it. Useful to see what
@@ -153,6 +153,12 @@ If something fails, send:
 - `/var/lib/dkms/slopinator/0.1.0/build/make.log`
 - the stats output
 - for a game, its Proton log (`PROTON_LOG=1`)
+
+To measure the real per-instruction cost on your machine:
+
+```bash
+gcc -O2 -o trapbench tests/bench/trapbench.c && ./trapbench
+```
 
 ## Limitations
 

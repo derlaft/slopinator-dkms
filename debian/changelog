@@ -1,3 +1,11 @@
+slopinator (0.1.0-3) unstable; urgency=medium
+
+  * DPPS/DPPD on the live-register path (no full FPU save/restore).
+  * Inline atomic user reads in the fast path.
+  * Trap profiler (profile=1, hot) and tests/bench/trapbench.c.
+
+ -- slopinator maintainers <slopinator@localhost>  Fri, 18 Dec 2026 12:30:00 +0000
+
 slopinator (0.1.0-2) unstable; urgency=medium
 
   * Review fixes: uprobe single-step hand-off, fault signals for unkillable

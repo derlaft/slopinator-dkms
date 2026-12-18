@@ -52,6 +52,10 @@ int slop_needs_fpu(const struct slop_insn *insn);
 /* 0: no FPU state; SLOP_FPU_IMAGE: needs a full FXSAVE image; else bit n =
  * XMMn used (plus MXCSR): an image with just those is enough. */
 #define SLOP_FPU_IMAGE (1u << 31)
+/* with the mask: execution clobbers hardware XMM0, XMM1 and MXCSR; write all
+ * listed registers and MXCSR back unconditionally */
+#define SLOP_FPU_CLOBBER (1u << 30)
+#define SLOP_FPU_XMM_MASK 0xffffu
 u32 slop_fpu_usage(const struct slop_insn *insn);
 /* Bytes slop_commit() will store to memory (0 if none). */
 u32 slop_store_len(const struct slop_insn *insn);

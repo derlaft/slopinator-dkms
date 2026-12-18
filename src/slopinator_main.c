@@ -213,13 +213,46 @@ struct slop_cb {
 	bool sleepable;
 };
 
+/*
+ * Atomic-context user read (the fast path: IRQs off, in the trapping task's
+ * own mm).  What copy_from_user_nofault() does, inline and without the
+ * parts that don't apply here (NMI mm check, hardened usercopy on our own
+ * stack buffers): masked user pointer (an address past the user range
+ * becomes one that faults), page faults disabled so a not-present page just
+ * fails, and 8-byte loads.  Sizes are at most 32 bytes.
+ */
+static __always_inline int read_user_atomic(void *dst, u64 addr, size_t len)
+{
+	const u8 __user *p = (const u8 __user *)(unsigned long)addr;
+	u8 *d = dst;
+	size_t i = 0;
+
+	pagefault_disable();
+	p = masked_user_access_begin(p);
+	for (; i + 8 <= len; i += 8) {
+		u64 v;
+
+		unsafe_get_user(v, (const u64 __user *)(p + i), fault);
+		memcpy(d + i, &v, 8);
+	}
+	for (; i < len; i++)
+		unsafe_get_user(d[i], p + i, fault);
+	user_access_end();
+	pagefault_enable();
+	return 0;
+fault:
+	user_access_end();
+	pagefault_enable();
+	return -EFAULT;
+}
+
 int slop_read_mem(void *cb, u64 addr, void *dst, size_t len)
 {
 	const void __user *p = (const void __user *)(unsigned long)addr;
 
 	if (((struct slop_cb *)cb)->sleepable)
 		return copy_from_user(dst, p, len) ? -EFAULT : 0;
-	return copy_from_user_nofault(dst, p, len) ? -EFAULT : 0;
+	return read_user_atomic(dst, addr, len);
 }
 
 int slop_write_mem(void *cb, u64 addr, const void *src, size_t len)
@@ -387,17 +420,21 @@ static int slop_execute_live(struct slop_insn *in, struct slop_regs *sr, u32 mas
 
 	asm volatile("stmxcsr %0" : "=m"(mx));
 	memcpy(img + 24, &mx, 4);
-	m = mask;
+	m = mask & SLOP_FPU_XMM_MASK;
 	for_each_set_bit(i, &m, 16)
 		xmm_read(i, img + 160 + 16 * i);
 	rc = slop_execute(in, sr, img);
-	if (rc != SLOP_OK && rc != SLOP_FPE)
+	/*
+	 * Write back even on failure when the core clobbered the hardware
+	 * registers (DPPS/DPPD run on the SSE unit).  On FPE only MXCSR flags
+	 * changed in the image; the registers there are untouched.
+	 */
+	if (rc != SLOP_OK && rc != SLOP_FPE && !(mask & SLOP_FPU_CLOBBER))
 		return rc;
-	/* on FPE only MXCSR flags changed; registers are untouched */
 	for_each_set_bit(i, &m, 16)
 		xmm_write(i, img + 160 + 16 * i);
 	memcpy(&mx2, img + 24, 4);
-	if (mx2 != mx)
+	if (mx2 != mx || (mask & SLOP_FPU_CLOBBER))
 		asm volatile("ldmxcsr %0" :: "m"(mx2));
 	return rc;
 }

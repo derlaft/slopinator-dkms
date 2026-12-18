@@ -446,9 +446,9 @@ static void dump(const char *tag, struct state *s)
  */
 static int exec_sparse(struct slop_insn *in, struct slop_regs *r, uint8_t *fx)
 {
-	uint32_t m = slop_fpu_usage(in);
-	if (m == 0 || (m & SLOP_FPU_IMAGE))
-		return slop_execute(in, r, m ? fx : NULL);
+	uint32_t u = slop_fpu_usage(in), m = u & SLOP_FPU_XMM_MASK;
+	if (u == 0 || (u & SLOP_FPU_IMAGE))
+		return slop_execute(in, r, u ? fx : NULL);
 	static uint8_t img[512] __attribute__((aligned(16)));
 	for (int i = 0; i < 512; i++)
 		img[i] = (uint8_t)(rnd() ^ 0x5a);

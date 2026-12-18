@@ -151,11 +151,16 @@ pub unsafe extern "C" fn slop_needs_fpu(insn: *const Insn) -> i32 {
 /// registers instead of a full FXSAVE image:
 ///   0                 no FPU state (integer instruction)
 ///   SLOP_FPU_IMAGE    needs a complete FXSAVE image (MMX forms: x87 tag/TOP
-///                     state; DPPS/DPPD: run on the real SSE unit)
+///                     state)
 ///   otherwise         bit n = XMMn is read and/or written; MXCSR may be read
 ///                     and written.  No other state is accessed, so an image
 ///                     holding just these registers (and MXCSR) suffices.
+///                     With SLOP_FPU_CLOBBER (DPPS/DPPD, which run on the real
+///                     SSE unit) execution also overwrites the hardware XMM0,
+///                     XMM1 and MXCSR: the caller must write all listed
+///                     registers (XMM0/1 included) and MXCSR back afterwards.
 pub const SLOP_FPU_IMAGE: u32 = 1 << 31;
+pub const SLOP_FPU_CLOBBER: u32 = 1 << 30;
 
 #[no_mangle]
 pub unsafe extern "C" fn slop_fpu_usage(insn: *const Insn) -> u32 {
@@ -163,7 +168,7 @@ pub unsafe extern "C" fn slop_fpu_usage(insn: *const Insn) -> u32 {
     if !insn.op.needs_fpu() {
         return 0;
     }
-    if insn.mmx != 0 || matches!(insn.op, Op::Dpps | Op::Dppd) {
+    if insn.mmx != 0 {
         return SLOP_FPU_IMAGE;
     }
     // xmm0: implicit mask (BLENDV*) / result (PCMPxSTRM); rm may name a GPR,
@@ -171,6 +176,9 @@ pub unsafe extern "C" fn slop_fpu_usage(insn: *const Insn) -> u32 {
     let mut m = 1u32 | (1 << (insn.reg & 15));
     if insn.is_mem == 0 {
         m |= 1 << (insn.rm & 15);
+    }
+    if matches!(insn.op, Op::Dpps | Op::Dppd) {
+        m |= 0b11 | SLOP_FPU_CLOBBER;
     }
     m
 }
