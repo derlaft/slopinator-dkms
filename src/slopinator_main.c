@@ -38,6 +38,8 @@
 #include <linux/mm.h>
 #include <linux/mmap_lock.h>
 #include <linux/uprobes.h>
+#include <linux/reboot.h>
+#include <linux/smp.h>
 
 #include <asm/cpufeature.h>
 #include <asm/debugreg.h>
@@ -65,7 +67,7 @@ MODULE_PARM_DESC(log_unhandled, "Log (rate limited) user #UD traps that are not 
 
 static bool fake_cpuid;
 module_param(fake_cpuid, bool, 0444);
-MODULE_PARM_DESC(fake_cpuid, "EXPERIMENTAL, AMD K8/K10 only: make CPUID report SSSE3/SSE4.1/SSE4.2 system-wide");
+MODULE_PARM_DESC(fake_cpuid, "EXPERIMENTAL, AMD family 10h-14h: make CPUID report SSSE3/SSE4.1/SSE4.2 system-wide (pins the module)");
 
 /* ------------------------------------------------------------ stats --- */
 
@@ -181,7 +183,7 @@ static void slop_to_regs(const struct slop_regs *sr, struct pt_regs *regs)
 	regs->cx = sr->gpr[1];
 	regs->dx = sr->gpr[2];
 	regs->bx = sr->gpr[3];
-	/* sp is never written by an emulated instruction */
+	regs->sp = sr->gpr[4];	/* e.g. popcnt %rax, %rsp */
 	regs->bp = sr->gpr[5];
 	regs->si = sr->gpr[6];
 	regs->di = sr->gpr[7];
@@ -230,10 +232,10 @@ static u8 *slop_fx_area(void)
 			fx->rdp = 0;
 			memset(fx->st_space, 0, sizeof(fx->st_space));
 		}
-		if (!(bv & XFEATURE_MASK_SSE)) {
+		/* MXCSR is saved whenever SSE or AVX is requested, even with
+		 * the SSE component in its init state: keep it */
+		if (!(bv & XFEATURE_MASK_SSE))
 			memset(st->fxsave.xmm_space, 0, sizeof(st->fxsave.xmm_space));
-			st->fxsave.mxcsr = MXCSR_DEFAULT;
-		}
 		xs->header.xfeatures = bv | XFEATURE_MASK_FP | XFEATURE_MASK_SSE;
 	}
 	return (u8 *)&st->fxsave;
@@ -242,11 +244,20 @@ static u8 *slop_fx_area(void)
 static void slop_signal(int sig, int code, unsigned long addr)
 {
 	struct kernel_siginfo info;
+	void __user *h = current->sighand->action[sig - 1].sa.sa_handler;
 
-	/* A blocked or ignored synchronous fault signal must still kill,
-	 * like force_sig_fault() does for real faults. */
-	if (sigismember(&current->blocked, sig) ||
-	    current->sighand->action[sig - 1].sa.sa_handler == SIG_IGN) {
+	/* What do_trap() would have recorded; uprobes (uprobe_deny_signal)
+	 * and the signal frame look at it. */
+	current->thread.trap_nr = X86_TRAP_UD;
+	current->thread.error_code = 0;
+	/*
+	 * A blocked or ignored synchronous fault signal must still kill, and
+	 * so must a default one sent to an unkillable task (container init),
+	 * like force_sig_fault() does for real faults; otherwise the task
+	 * would re-execute the instruction forever.
+	 */
+	if (sigismember(&current->blocked, sig) || h == SIG_IGN ||
+	    (h == SIG_DFL && (current->signal->flags & SIGNAL_UNKILLABLE))) {
 		force_sig(sig);
 		return;
 	}
@@ -340,9 +351,8 @@ static void slop_single_step(struct pt_regs *regs)
 	slop_signal(SIGTRAP, TRAP_TRACE, regs->ip);
 }
 
-static void slop_work_fn(struct callback_head *head)
+static noinline void slop_work_do(struct slop_work *w)
 {
-	struct slop_work *w = container_of(head, struct slop_work, head);
 	struct pt_regs *regs = task_pt_regs(current);
 	struct slop_cb cb = { .sleepable = true };
 	struct slop_regs sr;
@@ -405,6 +415,13 @@ static void slop_work_fn(struct callback_head *head)
 		slop_single_step(regs);
 out:
 	kfree(w);
+}
+
+static void slop_work_fn(struct callback_head *head)
+{
+	slop_work_do(container_of(head, struct slop_work, head));
+	/* last, as a tail jump: no module code runs after the reference is
+	 * dropped (this function has no stack protector epilogue) */
 	module_put(THIS_MODULE);
 }
 
@@ -509,7 +526,9 @@ static int slop_die_notify(struct notifier_block *nb, unsigned long val, void *d
 
 	if (val != DIE_TRAP || args->trapnr != X86_TRAP_UD)
 		return NOTIFY_DONE;
-	if (!user_mode(args->regs))
+	/* flat 64-bit or 32-bit user code only (not LDT / 16-bit segments) */
+	if (!user_mode(args->regs) ||
+	    (args->regs->cs != __USER_CS && args->regs->cs != __USER32_CS))
 		return NOTIFY_DONE;
 	return slop_fast(args->regs) ? NOTIFY_STOP : NOTIFY_DONE;
 }
@@ -569,13 +588,29 @@ static int fake_cpuid_offline(unsigned int cpu)
 	return 0;
 }
 
+static void fake_cpuid_restore(void *unused)
+{
+	fake_cpuid_offline(smp_processor_id());
+}
+
+static int fake_cpuid_reboot(struct notifier_block *nb, unsigned long a, void *b)
+{
+	on_each_cpu(fake_cpuid_restore, NULL, 1);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block cpuid_reboot_nb = {
+	.notifier_call = fake_cpuid_reboot,
+};
+
 static void fake_cpuid_init(void)
 {
 	int ret;
 
+	/* K8 (0Fh) needs a password to write the MSR: not supported */
 	if (boot_cpu_data.x86_vendor != X86_VENDOR_AMD ||
-	    boot_cpu_data.x86 < 0xf || boot_cpu_data.x86 > 0x14) {
-		pr_warn("fake_cpuid: only supported on AMD family 0Fh-14h, ignoring\n");
+	    boot_cpu_data.x86 < 0x10 || boot_cpu_data.x86 > 0x14) {
+		pr_warn("fake_cpuid: only supported on AMD family 10h-14h, ignoring\n");
 		return;
 	}
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "slopinator:cpuid",
@@ -585,6 +620,16 @@ static void fake_cpuid_init(void)
 		return;
 	}
 	cpuid_hp_state = ret;
+	if (atomic_read(&cpuid_ok_cpus)) {
+		/*
+		 * Programs cache CPUID: after an unload they would execute
+		 * SSE4 with nobody emulating it.  Pin the module, and undo
+		 * the override before kexec (the MSR survives into the next
+		 * kernel, which would then use SSE4 itself).
+		 */
+		__module_get(THIS_MODULE);
+		register_reboot_notifier(&cpuid_reboot_nb);
+	}
 	pr_info("fake_cpuid: CPUID override active on %d CPU(s)\n",
 		atomic_read(&cpuid_ok_cpus));
 }

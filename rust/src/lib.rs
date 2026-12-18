@@ -182,13 +182,14 @@ pub unsafe extern "C" fn slop_commit(insn: *mut Insn, regs: *mut Regs, cb: *mut 
 }
 
 #[cfg(not(test))]
+// With -Cpanic=immediate-abort (kernel build) a panic is an inline `ud2`
+// and this handler is never used; Kbuild refuses objects containing `ud2`,
+// so no panic is reachable in the module.  Host test builds use it.
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     extern "C" {
         fn slop_rust_panic();
     }
-    // Not declared noreturn so the function ends in a plain jump, which
-    // objtool can follow (slop_rust_panic() calls panic()).
     unsafe { slop_rust_panic() }
     loop {}
 }

@@ -97,9 +97,11 @@ value is restored on unload. Caveats:
   `memcpy` switches to an SSSE3 PALIGNR variant on K10, so every program
   traps constantly. With it, setting
   `GLIBC_TUNABLES=glibc.cpu.hwcaps=-SSSE3,-SSE4_1,-SSE4_2` is mandatory.
-- It is not re-applied on the boot CPU after suspend/resume, and unloading
-  the module while it is active makes programs that cached the CPUID bits
-  crash with SIGILL.
+- It is not re-applied on the boot CPU after suspend/resume.
+- While active, the module can't be unloaded: programs that cached the CPUID
+  bits would crash with SIGILL. The override is undone before reboot and
+  kexec, but not before a kdump crash kernel starts. Don't combine it with
+  kdump.
 - `/proc/cpuinfo` keeps showing the real flags. The kernel itself never uses
   the emulated instructions.
 

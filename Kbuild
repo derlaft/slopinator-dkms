@@ -58,6 +58,9 @@ quiet_cmd_rustcore = RUSTC   $@
 		-L $(RB) --extern core=$(RB)/libcore.rlib --emit=obj -o $@ && \
 	if $(OBJDUMP) -r $@ | grep -q -E 'GOTPCREL|GOTOFF|TLSGD'; then \
 		echo "slopinator: $@ has relocations the module loader can't handle" >&2; \
+		rm -f $@; exit 1; fi && \
+	if $(OBJDUMP) -d $@ | grep -q -w ud2; then \
+		echo "slopinator: $@ contains ud2 (a reachable Rust panic/abort); that would oops the kernel" >&2; \
 		rm -f $@; exit 1; fi \
 	$(cmd_objtool)
 
